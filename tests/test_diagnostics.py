@@ -118,6 +118,7 @@ class DiagnosticsTests(unittest.TestCase):
     def test_only_explicit_game_builds_are_supported(self):
         self.assertTrue(supported_game_hash(GAME_HASH))
         self.assertTrue(supported_game_hash(UPDATED_GAME_HASH))
+        self.assertTrue(supported_game_hash('b21e7a0a0a20671ad8b7a6743cb3f97811a1ee1184e2b718420be729fa38e203'))
         self.assertFalse(supported_game_hash('0'*64))
         self.assertFalse(supported_game_hash(None))
 

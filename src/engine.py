@@ -22,8 +22,10 @@ ADAPTER = 'kuf-steam-1.416-experimental-v1'
 GAME_HASH = '69f2575ad14c78d3c6f7c15d0187234be005f06abf095d3f1bd602f1c3722868'
 UPDATED_GAME_HASH = 'd72bc8814c4e3c5614b893c79fde5ac13bf17fcaa7f830dff8f4e240126e5cfc'
 
+STEAM_26533758_HASH = 'b21e7a0a0a20671ad8b7a6743cb3f97811a1ee1184e2b718420be729fa38e203'
+
 def supported_game_hash(digest):
-    return digest in (GAME_HASH, UPDATED_GAME_HASH)
+    return digest in (GAME_HASH, UPDATED_GAME_HASH, STEAM_26533758_HASH)
 
 RULES = hashlib.sha256(b'KUFReplay-native-command-adapter-v1-singleplayer-same-initial-state').hexdigest()
 MAGIC = b'KUFTRC01'
@@ -400,7 +402,7 @@ def launch_engine(game, store, mode='record', replay=None):
     if not supported_game_hash(identity.get('sha256')):
         raise ValueError('GB01: 지원하지 않는 게임 빌드입니다. 후킹하지 않았습니다.\n'
                          f"파일: {game}\nSHA256: {identity.get('sha256', '읽기 실패')}\n"
-                         'Steam 파일 무결성 확인 후 다시 시도하거나 에러코드 폴더의 game-build.json을 제보해 주세요.')
+                         '런처 업데이트와 Steam 파일 무결성을 확인해 주세요. 문제가 계속되면 에러리포트를 제보해 주세요.')
     directory=native_dir()
     helper,dll=directory/'KUFReplayInjector.exe',directory/'KUFReplayEngine.dll'
     if not helper.exists() or not dll.exists():

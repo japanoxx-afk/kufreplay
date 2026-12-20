@@ -43,7 +43,7 @@ class Launcher:
             ttk.Button(controls, text=title, command=fn).pack(side='left', padx=(0, 6))
         reports = ttk.Frame(outer)
         reports.pack(fill='x', pady=(0, 10))
-        ttk.Button(reports, text='에러리포트로그.zip', command=self.export_report_zip).pack(side='left')
+        ttk.Button(reports, text='에러리포트 저장 (ZIP)', command=self.export_report_zip).pack(side='left')
         ttk.Button(reports, text='에러코드 폴더 열기', command=self.open_errors).pack(side='left', padx=6)
         ttk.Label(reports, text='선택 리플레이와 최근 원본 기록·진단 로그를 ZIP으로 저장').pack(side='left', padx=6)
         settings = ttk.Frame(outer)
@@ -186,7 +186,14 @@ class Launcher:
             self.status.set(f'저장 폴더: {self.store.replays}')
             if error:
                 log_error(self.store.root,'launcher-task',error)
-                messagebox.showerror('작업 실패', str(error))
+                if str(error).startswith('GB01:'):
+                    game=self.game_path.get()
+                    if messagebox.askyesno('GB01 · 게임 버전 확인', str(error) +
+                            '\n\n에러리포트 ZIP을 저장할까요? 게임 버전과 로그가 포함되며 자동 전송되지 않습니다.'):
+                        self.work(lambda: create_report_zip(self.store.root, game, logs_only=True),
+                                  self.report_saved, key='diagnostics-zip')
+                else:
+                    messagebox.showerror('작업 실패', str(error))
             else:
                 done(result)
             if self.pending:
@@ -259,11 +266,12 @@ class Launcher:
         item=self.rows.get(chosen[0]) if chosen else None
         replay=item[0] if item else None
         game=self.game_path.get()
-        def done(path):
-            self.status.set(f'에러리포트 ZIP 생성 완료: {path}')
-            os.startfile(path.parent)
-            messagebox.showinfo('에러리포트 ZIP 생성 완료',f'{path.name}\n\n열린 폴더의 이 ZIP 파일을 제보해 주세요.')
-        self.work(lambda:create_report_zip(self.store.root,game,replay),done,key='diagnostics-zip')
+        self.work(lambda:create_report_zip(self.store.root,game,replay),self.report_saved,key='diagnostics-zip')
+
+    def report_saved(self, path):
+        self.status.set(f'에러리포트 ZIP 생성 완료: {path}')
+        os.startfile(path.parent)
+        messagebox.showinfo('에러리포트 ZIP 생성 완료',f'{path.name}\n\n열린 폴더의 이 ZIP 파일을 제보해 주세요.')
 
     def import_replay(self):
         path = filedialog.askopenfilename(filetypes=[('KUF 리플레이', '*.kufreplay')])

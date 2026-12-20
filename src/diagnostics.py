@@ -96,14 +96,16 @@ REPORT_FILE_LIMIT = 128 * 1024 * 1024
 REPORT_TOTAL_LIMIT = 256 * 1024 * 1024
 CAPTURE_NAME = re.compile(r'(\d+_\d+\.partial)(?:\.(?:complete|processed|recovered|rejected|population|json))*')
 
-def create_report_zip(root, game=None, replay=None):
+def create_report_zip(root, game=None, replay=None, *, logs_only=False):
     """Bundle bounded diagnostic evidence locally, including the unfinished tail."""
     root=Path(root).resolve()
     report=create_report(root,game)
     target=report.with_suffix('.zip')
     temporary=Path(str(target)+'.partial')
     included=[];skipped=[];total=0;related=None
-    if replay is None:
+    if logs_only:
+        replay=None
+    elif replay is None:
         replays=sorted((root/'Replays').glob('*.kufreplay'),key=lambda p:p.stat().st_mtime,reverse=True)
         replay=replays[0] if replays else None
     if replay is not None:
@@ -123,7 +125,7 @@ def create_report_zip(root, game=None, replay=None):
         except (OSError,ValueError,KeyError,TypeError,AttributeError,zipfile.BadZipFile) as error:
             skipped.append({'name':replay.name,'reason':'원본 기록 연결 정보 확인 실패: '+str(error)})
     families={}
-    for source in (root/'CaptureInbox').glob('*'):
+    for source in (() if logs_only else (root/'CaptureInbox').glob('*')):
         match=CAPTURE_NAME.fullmatch(source.name)
         if match:
             try: families.setdefault(match[1],[]).append((source,source.stat().st_mtime))
