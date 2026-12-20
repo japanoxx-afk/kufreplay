@@ -336,5 +336,18 @@ class EngineTests(unittest.TestCase):
                     self.assertTrue(source.with_suffix('.partial.recovered').exists())
                     self.assertEqual(collect_completed(game,store),([],[]))
 
+                    # Same PID/session can recur after restart. Identical input is
+                    # a retry, but a different interrupted match must be recovered.
+                    raw=source.with_suffix('.partial.recovered').read_bytes()
+                    source.write_bytes(raw)
+                    self.assertEqual(collect_completed(game,store),([],[]))
+                    self.assertFalse(source.exists())
+                    source.write_bytes(raw+b'x')
+                    again,errors=collect_completed(game,store)
+                    self.assertEqual(errors,[])
+                    self.assertEqual(len(again),1)
+                    self.assertEqual(validate(again[0])['recovery']['truncated_tail_bytes'],11)
+                    self.assertEqual(source.with_suffix('.partial.recovered').read_bytes(),raw)
+
 if __name__=='__main__':
     unittest.main()

@@ -86,6 +86,12 @@ def validate(path):
         for key in ('game_version', 'rules_version', 'adapter_id', 'recorded_at', 'map_id'):
             if not isinstance(m.get(key), str) or not 0 < len(m[key]) <= 256:
                 raise ValueError(f'{key} 메타데이터 오류')
+        if 'recovery' in m:
+            recovery=m['recovery']
+            if not isinstance(recovery,dict) or not isinstance(recovery.get('source'),str) or not re.fullmatch(r'[\w.-]+\.partial', recovery['source']):
+                raise ValueError('복구 원본 정보 오류')
+            if 'source_sha256' in recovery and (not isinstance(recovery['source_sha256'],str) or not SHA.fullmatch(recovery['source_sha256'])):
+                raise ValueError('복구 원본 해시 오류')
         datetime.fromisoformat(m['recorded_at'])
         if type(m.get('ticks')) is not int or not 0 < m['ticks'] < 2**63:
             raise ValueError('틱 정보 오류')

@@ -30,6 +30,12 @@ def fixture(path, when='2026-10-11T12:00:00+09:00', extra=None, corrupt=False, c
             z.writestr(extra, b'bad')
 
 class StoreTests(unittest.TestCase):
+    def test_invalid_recovery_metadata(self):
+        for value in (None, [], {'source':[]}, {'source':'../bad'}):
+            fixture(self.source,metadata={'recovery':value})
+            with self.assertRaises(ValueError):
+                validate(self.source)
+
     def test_optional_tick_interval_validation(self):
         for interval in ('30', True, 0, 1001):
             fixture(self.source,metadata={'tick_interval_ms':interval})

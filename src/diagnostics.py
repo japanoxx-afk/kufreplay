@@ -94,7 +94,7 @@ def create_report(root,game=None):
 
 REPORT_FILE_LIMIT = 128 * 1024 * 1024
 REPORT_TOTAL_LIMIT = 256 * 1024 * 1024
-CAPTURE_NAME = re.compile(r'(\d+_\d+\.partial)(?:\.(?:complete|processed|recovered|rejected|population|json))*')
+CAPTURE_NAME = re.compile(r'(\d+_\d+\.partial)(?:\.(?:complete|processed|recovered|rejected|population|json|[0-9a-f]{32}))*')
 
 def create_report_zip(root, game=None, replay=None, *, logs_only=False):
     """Bundle bounded diagnostic evidence locally, including the unfinished tail."""

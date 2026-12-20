@@ -287,7 +287,7 @@ def package_capture(source, game, store, recovery=None, population_source=None):
             for name,data in contents.items():
                 z.writestr(name,data)
         result = store.import_file(temp,permanent=False)
-        source.rename(source.with_suffix(source.suffix+'.processed'))
+        archive_capture(source,'.processed')
         return result
     finally:
         temp.unlink(missing_ok=True)
@@ -324,6 +324,7 @@ def recover_closed_capture(source, game, store):
     try:
         return package_capture(temporary,game,store,recovery={
             'reason':'missing-end-record', 'source':source.name,
+            'source_sha256':hashlib.sha256(raw).hexdigest(),
             'discarded_batches':1, 'discarded_commands':original.commands-trace.commands,
             'truncated_tail_bytes':len(raw)-complete_end,
             'final_tick':trace.final[0]},population_source=source)
@@ -437,10 +438,29 @@ def collect_completed(game, store):
         finally:
             lock.seek(0);msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
 
+def archive_capture(source,suffix):
+    # Windows rename fails when a recycled PID/session already has an archive.
+    target=source.with_name(source.name+suffix)
+    if target.exists():
+        target=target.with_name(target.name+'.'+uuid.uuid4().hex)
+    source.rename(target)
+    return target
+
 def _collect_completed(game, store):
     result, errors=[], []
-    recovered_sources={m.get('recovery',{}).get('source') for _,m,_ in store.listing()}
     inbox=store.root/'CaptureInbox'
+    orphans=list(inbox.glob('*.partial'))
+    recovered_sources=set()
+    for _,m,_ in (store.listing() if orphans else ()):
+        info=m.get('recovery',{})
+        if not info.get('source_sha256'): continue
+        m.pop('_player_names_display',None)
+        try:
+            signature=_signature(_key(store.root),m)
+        except (ValueError,OSError):
+            continue
+        if signature==m.get('local_signature'):
+            recovered_sources.add((info['source'],info['source_sha256']))
     sources=list(inbox.glob('*.partial.complete'))
     # Revalidate captures rejected by 0.2.12's auxiliary-slot enum check.
     # Other rejected files stay quarantined; package_capture validates all data again.
@@ -456,29 +476,26 @@ def _collect_completed(game, store):
         try:
             result.append(package_capture(source,game,store))
         except (ValueError,OSError,UnicodeError,zipfile.BadZipFile) as error:
-            rejected=source.with_suffix(source.suffix+'.rejected')
-            source.rename(rejected)
+            rejected=archive_capture(source,'.rejected')
             atomic_json(rejected.with_suffix(rejected.suffix+'.json'),{'error':str(error)})
             errors.append(str(error))
-    for source in (store.root/'CaptureInbox').glob('*.partial'):
+    for source in orphans:
         match=re.fullmatch(r'(\d+)_\d+\.partial',source.name)
-        if not match or process_alive(int(match[1])):
-            continue
-        if source.name in recovered_sources:
-            source.rename(source.with_suffix('.partial.recovered'))
+        if not match or process_alive(int(match[1])) or not source.is_file():
             continue
         try:
             if source.stat().st_size>MAX_TRACE: raise ValueError('기록 크기 제한 초과')
+            raw=source.read_bytes()
             try:
-                parse_trace(source.read_bytes())
+                parse_trace(raw)
             except ValueError:
-                result.append(recover_closed_capture(source,game,store))
-                source.rename(source.with_suffix('.partial.recovered'))
+                if (source.name,hashlib.sha256(raw).hexdigest()) not in recovered_sources:
+                    result.append(recover_closed_capture(source,game,store))
+                archive_capture(source,'.recovered')
             else:
                 result.append(package_capture(source,game,store))
         except (ValueError,OSError,UnicodeError,zipfile.BadZipFile) as error:
-            rejected=source.with_suffix('.partial.rejected')
-            source.rename(rejected)
+            rejected=archive_capture(source,'.rejected')
             atomic_json(rejected.with_suffix(rejected.suffix+'.json'),{'error':str(error)})
             errors.append(str(error))
     return result, errors
