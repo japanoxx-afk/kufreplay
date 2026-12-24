@@ -1,5 +1,8 @@
+import os
+import struct
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +11,74 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import native_replay
 
 ORIGINAL = b'[application]\r\nlanguage = "AUTO"\r\nmultiplayergamemode = 1\r\n'
+
+
+def official(slots, names, players=None):
+    """Layout taken from a real format 2 file of game version 1.5."""
+    start = bytearray(native_replay.START_SIZE)
+    struct.pack_into('<Q', start, 16, 1798107389)
+    start[544:544 + 10] = '숲.kfm'.encode('cp949').ljust(10, b'\0')
+    for i in range(11):  # Unused slots look like computers, as in the real file.
+        controller, race = slots[i] if i < len(slots) else (2, 1000)
+        struct.pack_into('<2IHi', start, 839 + i * 14, controller, race, 1, -1)
+    for i in range(8):
+        name = names[i] if i < len(names) else f'Player{i + 1}'
+        start[1122 + i * 64:1122 + i * 64 + 64] = name.encode('cp949').ljust(64, b'\0')
+    game_map = bytearray(b'KUF Map File v0.67'.ljust(64, b'\0'))
+    struct.pack_into('<I', game_map, 0x2c, players or len(slots))
+    record = lambda kind, data: struct.pack('<2I', kind, len(data)) + bytes(data)
+    return (b'KUFRPL01' + struct.pack('<I', 2) + bytes(81) + record(1, start) + record(2, game_map) +
+            record(3, bytes(16)) + record(6, struct.pack('<6I', 5972, 0, 0, 0, 1, 1)))
+
+
+class DecodeTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def inspect(self, data):
+        path = self.root / 'a.kufrpl'
+        path.write_bytes(data)
+        return native_replay.inspect(path)
+
+    def test_computer_and_human_matches(self):
+        replay = self.inspect(official([(1, 1000), (2, 2000)], ['seo']))
+        self.assertEqual((replay.map_name, replay.start, replay.ticks), ('숲.kfm', 1798107389, 5972))
+        self.assertTrue(replay.match.excluded)
+        replay = self.inspect(official([(1, 1000), (3, 2000)], ['seo', '상대']))
+        self.assertEqual(replay.match.names, ('seo', '상대'))
+        self.assertTrue(replay.match.uploadable)
+        self.assertFalse(self.inspect(official([(1, 1000), (3, 2000), (2, 1000)], ['seo', '상대'])).match.uploadable)
+
+    def test_doubtful_files_are_kept_and_not_sent(self):
+        good = official([(1, 1000), (3, 2000)], ['seo', '상대'])
+        newer = bytearray(good)
+        newer[8] = 3
+        for data in (official([(1, 1000), (3, 2000), (3, 1000)], ['seo', '상대']), official([(1, 1000), (7, 1000)], ['a', 'b']),
+                     bytes(newer), good[:-1], good[:200], b''):
+            match = self.inspect(data).match
+            self.assertEqual(match.kind, 'unknown')
+            self.assertFalse(match.excluded or match.uploadable)
+
+    def test_new_computer_matches_are_moved_and_bounded(self):
+        game = self.root / 'game/KingdomUnderFire.exe'
+        records = game.parent / 'Replay/records'
+        records.mkdir(parents=True)
+
+        def save(name, slots, age):
+            path = records / name
+            path.write_bytes(official(slots, ['seo', '상대']))
+            os.utime(path, (time.time() - age,) * 2)
+        for i in range(3):
+            save(f'ai{i}.kufrpl', [(1, 1000), (2, 1000)], 60 + i)
+        save('old.kufrpl', [(1, 1000), (2, 1000)], 5000)
+        save('writing.kufrpl', [(1, 1000), (2, 1000)], 0)
+        save('people.kufrpl', [(1, 1000), (3, 1000)], 60)
+        with patch('native_replay.SKIPPED_KEEP', 2):
+            self.assertEqual(native_replay.set_aside(game, self.root / 'data', time.time() - 1000), 3)
+        self.assertEqual(sorted(p.name for p in records.iterdir()), ['old.kufrpl', 'people.kufrpl', 'writing.kufrpl'])
+        self.assertEqual(sorted(p.name for p in (self.root / 'data/Skipped').iterdir()), ['ai0.kufrpl', 'ai1.kufrpl'])
 
 
 class NativeReplayTests(unittest.TestCase):

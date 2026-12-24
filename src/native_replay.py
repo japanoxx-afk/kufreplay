@@ -5,19 +5,119 @@ The game writes and plays .kufrpl files itself when kufmain.ini has
 """
 import os
 import re
+import shutil
+import struct
 import subprocess
+import time
+import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from diagnostics import log_error
+from match_policy import COMPUTER, EMPTY, LOCAL_HUMAN, OBSERVER_RACE, REMOTE_HUMAN, Match, player_name
 from steam_launch import APP_ID
 
 MAGIC = b'KUFRPL01'
 EXTENSION = '.kufrpl'
 MAX_INI = 1024 * 1024
 MAX_FILES = 2000
+HEADER = 93                      # Magic, format version, build and app version
+START_SIZE, MAP_HEAD = 1694, 0x30
+# Offsets inside the start record
+MAP_NAME, SLOTS, NAMES = 544, 839, 1122
+SLOT = struct.Struct('<2IHi')    # controller, race, ready, descriptor
+TICK_MS = 30                     # Approximate: the file has no confirmed interval field.
+SKIPPED_KEEP = 20
+SETTLE_SECONDS = 5
 STAMP = re.compile(r'(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)')
 _SECTION = re.compile(rb'^[ \t]*\[([^\]\r\n]*)\]', re.MULTILINE)
 _REPLAY = re.compile(rb'^([ \t]*replay[ \t]*=[ \t]*)([^\r\n;]*)', re.MULTILINE | re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class NativeReplay:
+    match: Match
+    map_name: str = ''
+    start: float = 0
+    ticks: int = 0
+
+
+def inspect(path):
+    """Decode who played from the header, map size and end record of format 2.
+
+    [u32 kind, u32 size, data] records follow the header: 1 start, 2 map, 3/4/5
+    command batches, 6 end. Anything unexpected gives an unknown match, which is
+    kept and never sent.
+    """
+    unknown = NativeReplay(Match('unknown'))
+    try:
+        with Path(path).open('rb') as stream:
+            head = stream.read(HEADER + 8 + START_SIZE + 8 + MAP_HEAD)
+            stream.seek(-32, os.SEEK_END)
+            tail = stream.read(32)
+        if (len(head) != HEADER + 16 + START_SIZE + MAP_HEAD or not head.startswith(MAGIC) or
+                struct.unpack_from('<I', head, 8)[0] != 2 or
+                struct.unpack_from('<2I', head, HEADER) != (1, START_SIZE) or
+                struct.unpack_from('<2I', tail) != (6, 24)):
+            return unknown
+        start = head[HEADER + 8:HEADER + 8 + START_SIZE]
+        kind = struct.unpack_from('<I', head, HEADER + 8 + START_SIZE)[0]
+        game_map = head[-MAP_HEAD:]
+        players = struct.unpack_from('<I', game_map, 0x2c)[0]
+        if kind != 2 or not game_map.startswith(b'KUF Map File') or not 1 <= players <= 8:
+            return unknown
+        humans = computers = unclear = 0
+        names, slots = [], []
+        for slot in range(players):  # Slots beyond the map's player count hold defaults.
+            controller, race, _, _ = SLOT.unpack_from(start, SLOTS + slot * SLOT.size)
+            slots.append((controller, race))
+            if race == OBSERVER_RACE or controller == EMPTY:
+                continue
+            if controller == COMPUTER:
+                computers += 1
+            elif controller in (LOCAL_HUMAN, REMOTE_HUMAN):
+                name = player_name(start[NAMES + slot * 64:NAMES + (slot + 1) * 64], slot)
+                if name and name not in names:
+                    humans += 1
+                    names.append(name)
+                else:
+                    unclear += 1
+            else:
+                unclear += 1
+        kind = 'computer' if computers else 'unknown' if unclear else 'humans'
+        return NativeReplay(Match(kind, humans, computers, tuple(names), tuple(slots)),
+                            start[MAP_NAME:MAP_NAME + 256].split(b'\0', 1)[0].decode('cp949', 'replace'),
+                            struct.unpack_from('<Q', start, 16)[0], struct.unpack_from('<I', tail, 8)[0])
+    except (OSError, struct.error):
+        return unknown
+
+
+def set_aside(game, root, since, extra=None):
+    """Move new matches with a computer out of the game's replay list. Returns the count."""
+    moved, folder = 0, Path(root) / 'Skipped'
+    for path, _ in listing(game, extra):
+        try:
+            modified = path.stat().st_mtime
+            if modified < since or time.time() - modified < SETTLE_SECONDS:
+                continue
+            match = inspect(path).match
+            if not match.excluded:
+                continue
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / path.name
+            if target.exists():
+                target = folder / f'{path.stem}_{uuid.uuid4().hex[:8]}{EXTENSION}'
+            shutil.move(path, target)
+            moved += 1
+            log_error(root, 'match-skipped', f'{path.name}: {match.reason} slots={match.slots}')
+        except OSError as error:
+            log_error(root, 'match-skip', error)
+    if moved:
+        kept = sorted(folder.glob('*' + EXTENSION), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in kept[SKIPPED_KEEP:]:
+            old.unlink(missing_ok=True)
+    return moved
 
 
 def ini_path(game):
@@ -105,7 +205,7 @@ def folders(game, extra=None):
 
 
 def listing(game, extra=None):
-    """Newest first: [(path, info)]. Who played is not decoded, so none of these is ever sent."""
+    """Newest first: [(path, info)]."""
     items = {}
     for folder in folders(game, extra):
         for path in folder.rglob('*' + EXTENSION):

@@ -18,6 +18,7 @@ import arena
 from engine import _key, _signature
 from replay_store import Store
 from test_match_policy import capture
+from test_native_replay import official
 
 HUMANS = capture([(1, 1000), (3, 2000)], ['가', '나'])
 COMPUTER = capture([(1, 1000), (3, 2000), (2, 1000)], ['가', '나'])
@@ -79,6 +80,16 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(headers['X-Arena-Token'], 't0ken')
         self.assertEqual(uploader.status(good), ('sent', '전송됨', 'https://akansas.synology.me/m/1'))
         self.assertEqual(uploader.status(self.store.replays / 'computer.kufreplay')[0], 'excluded')
+
+    def test_official_replays_follow_the_same_rule(self):
+        folder = self.store.root / 'records'
+        folder.mkdir()
+        for name, other in (('people.kufrpl', 3), ('ai.kufrpl', 2)):
+            (folder / name).write_bytes(official([(1, 1000), (other, 2000)], ['seo', '상대']))
+            os.utime(folder / name, (time.time() - 60,) * 2)
+        uploader = arena.ReplayUploader(self.store, token=lambda: 't', native=lambda: list(folder.iterdir()))
+        with patch('arena._post', Fake(CREATED)):
+            self.assertEqual([name for name, _ in uploader.run_once()], ['people.kufrpl'])
 
     def test_manual_send_still_refuses_computer_matches(self):
         replay(self.store, 'computer.kufreplay', COMPUTER)

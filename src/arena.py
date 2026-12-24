@@ -22,6 +22,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+import native_replay
 from diagnostics import game_identity, log_error, record_game_identity
 from match_policy import inspect_replay
 from replay_store import atomic_json
@@ -156,10 +157,15 @@ def _sections(root):
     return sections
 
 
+def replay_match(path):
+    path = Path(path)
+    return native_replay.inspect(path).match if path.suffix.lower() == native_replay.EXTENSION else inspect_replay(path)
+
+
 def _attachment(path):
     """(attachment or None, summary text). Matches with a computer are never attached."""
     path = Path(path)
-    match = inspect_replay(path)
+    match = replay_match(path)
     summary = f'{path.name}\n참가자: {", ".join(match.names) or "확인 불가"}'
     if not match.uploadable:
         return None, summary + f'\n첨부하지 않음: {match.reason}'
@@ -270,8 +276,8 @@ def recorded_here(path, root):
 class ReplayUploader:
     """Sends finished human multiplayer replays; every other file stays on this PC."""
 
-    def __init__(self, store, token=upload_token):
-        self.store, self.token = store, token
+    def __init__(self, store, token=upload_token, native=lambda: ()):
+        self.store, self.token, self.native = store, token, native  # native() lists .kufrpl files
         self.path = store.root / 'arena-uploads.json'
         self.lock = threading.RLock()     # State shared with the UI thread
         self.scan_lock = threading.Lock()
@@ -311,12 +317,12 @@ class ReplayUploader:
         known = self.verdicts.get(path.name)
         if known and known[0] == mark:
             return known[1]
-        match = inspect_replay(path)
+        match = replay_match(path)
         if not match.uploadable:
             reason = match.reason
         elif stat.st_size > MAX_REPLAY:
             reason = '파일이 너무 큼'
-        elif not recorded_here(path, self.store.root):
+        elif path.suffix.lower() != native_replay.EXTENSION and not recorded_here(path, self.store.root):
             reason = '가져온 파일'
         else:
             reason = ''
@@ -348,7 +354,7 @@ class ReplayUploader:
 
     def pending(self, force=()):
         now, found = time.time(), []
-        for path in self.store.replays.glob('*.kufreplay'):
+        for path in [*self.store.replays.glob('*.kufreplay'), *self.native()]:
             try:
                 stat = path.stat()
                 if path.name in self.state['files'] and path.name not in force:

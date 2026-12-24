@@ -62,8 +62,7 @@ def _headers(raw):
     return found
 
 
-def _player_name(data, slot):
-    field = data[4+slot*64:4+(slot+1)*64]
+def player_name(field, slot):
     try:
         name = field.split(b'\0', 1)[0].decode('cp949').strip()
     except UnicodeError:
@@ -99,7 +98,7 @@ def inspect_trace(raw):
             computers += 1
         elif controller in (LOCAL_HUMAN, REMOTE_HUMAN):
             humans += 1
-            name = _player_name(names_record, slot)
+            name = player_name(names_record[4+slot*64:4+(slot+1)*64], slot)
             if name and name not in names:
                 names.append(name)
     return Match('computer' if computers else 'humans', humans, computers, tuple(names), tuple(slots))

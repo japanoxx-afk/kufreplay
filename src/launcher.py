@@ -1,6 +1,7 @@
 import os
 import queue
 import threading
+import time
 import tkinter as tk
 import traceback
 import webbrowser
@@ -49,7 +50,13 @@ class Launcher:
     def __init__(self, root):
         self.root = root
         self.store = Store()
-        self.uploader = arena.ReplayUploader(self.store)
+        # Read by the upload thread, so it uses the settings instead of Tk variables.
+        self.uploader = arena.ReplayUploader(self.store, native=lambda: [path for path, _ in native_replay.listing(
+            self.store.config.get('game_path', str(DEFAULT_GAME)), self.store.config.get('native_folder'))])
+        if 'native_since' not in self.store.config:
+            self.store.config['native_since'] = time.time()  # Replays made earlier are never moved.
+            self.store.save()
+        self.native_seen = None
         self.events = queue.Queue()
         self.busy = False
         self.pending = []
@@ -88,6 +95,7 @@ class Launcher:
         root.after(100, self.poll)
         root.after(2000, self.collect)
         root.after(500, self.watch_uploads)
+        root.after(3000, self.watch_native)
 
     # ── Layout ─────────────────────────────────────────────────
 
@@ -221,6 +229,10 @@ class Launcher:
         ttk.Checkbutton(body, text='64비트 게임을 실행할 때 게임의 공식 리플레이 기록 켜기 (res\\kufmain.ini의 replay 값 변경)',
                         variable=self.native_on, style='Panel.TCheckbutton', command=self.toggle_native).grid(
             row=2, column=0, columnspan=2, sticky='w', pady=(px(12), 0))
+        self.skip_on = tk.BooleanVar(value=self.store.config.get('native_skip', True))
+        ttk.Checkbutton(body, text='컴퓨터가 있는 새 경기는 게임의 리플레이 목록에서 빼기 (최근 20개는 Skipped 폴더에 보관)',
+                        variable=self.skip_on, style='Panel.TCheckbutton', command=self.toggle_native).grid(
+            row=3, column=0, columnspan=2, sticky='w', pady=(px(6), 0))
         body = self.panel(page, 2, '보관', '최근 경기만 남기고 오래된 .kufreplay 파일은 자동으로 지웁니다. '
                                         '영구저장한 경기와 게임의 공식 리플레이는 지우지 않습니다.')
         ttk.Label(body, text='최근 경기 보관 개수', style='Panel.TLabel').pack(side='left')
@@ -327,6 +339,29 @@ class Launcher:
             self.work(run, done, key='collect', background=True)
         self.root.after(2000, self.collect)
 
+    def watch_native(self):
+        """Pick up matches that the 64-bit game has just saved."""
+        game, extra = self.game_path.get(), self.store.config.get('native_folder')
+        skip, since = self.skip_on.get(), self.store.config['native_since']
+
+        def run():
+            moved = native_replay.set_aside(game, self.store.root, since, extra) if skip else 0
+            seen = [(str(path), info['size']) for path, info in native_replay.listing(game, extra)]
+            return moved, seen, self.load_items(game) if seen != self.native_seen else None
+
+        def done(result):
+            moved, seen, items = result
+            changed, self.native_seen = self.native_seen is not None, seen
+            if items is not None:
+                self.render(items)
+                if changed:
+                    self.uploader.wake.set()
+            if moved:
+                self.status.set(f'컴퓨터가 있는 경기 {moved}개를 리플레이 목록에서 뺐습니다.')
+        if not self.busy and not self.pending:
+            self.work(run, done, key='native', background=True)
+        self.root.after(5000, self.watch_native)
+
     # ── Replay list ────────────────────────────────────────────
 
     def load_items(self, game):
@@ -353,10 +388,18 @@ class Launcher:
                           'players': info.get('_player_names_display', '이름 정보 없음'), 'duration': replay_time(info),
                           'multiplayer': info.get('recording_mode') == 'multiplayer', 'computer': match.excluded})
         for path, info in native_replay.listing(game, self.store.config.get('native_folder')):
+            replay = native_replay.inspect(path)
+            try:
+                self.uploader.verdict(path)
+            except OSError:
+                continue
+            match, seconds = replay.match, replay.ticks * native_replay.TICK_MS // 1000
+            names = ', '.join(match.names) or '이름 정보 없음'
             items.append({'path': path, 'native': True, 'pinned': False, 'compat': '공식 리플레이',
-                          'map': '멀티플레이 기록' if info['multiplayer'] else '공식 기록',
-                          'when': info['when'], 'players': '게임에서 확인', 'duration': '-',
-                          'multiplayer': info['multiplayer'], 'computer': False})
+                          'map': Path(replay.map_name).stem or '지도 정보 없음', 'when': info['when'],
+                          'players': names + (f' + 컴퓨터 {match.computers}' if match.computers else ''),
+                          'duration': f'{seconds // 60}:{seconds % 60:02d}' if seconds else '-',
+                          'multiplayer': info['multiplayer'], 'computer': match.excluded})
         return sorted(items, key=lambda item: item['when'], reverse=True)
 
     is_x64 = False
@@ -366,8 +409,6 @@ class Launcher:
         self.redraw()
 
     def upload_state(self, item):
-        if item['native']:
-            return 'native', '아직 지원 안 함', ''
         return self.uploader.status(item['path'])
 
     def visible(self, item, state):
@@ -508,7 +549,8 @@ class Launcher:
 
     def toggle_native(self):
         self.store.config['native_record'] = self.native_on.get()
-        self.work(self.store.save, lambda _: self.status.set('다음 게임 실행부터 적용됩니다.'))
+        self.store.config['native_skip'] = self.skip_on.get()
+        self.work(self.store.save, lambda _: self.status.set('설정을 저장했습니다.'))
 
     def pick_game(self):
         path = filedialog.askopenfilename(filetypes=[('게임 실행 파일', '*.exe')])
@@ -547,7 +589,7 @@ class Launcher:
 
     def send_selected(self):
         item = self.current()
-        if not item or item['native']:
+        if not item:
             return
         name = item['path'].name
 
@@ -665,7 +707,7 @@ class ReportWindow:
         self.text = self.box(body, 5)
         self.text.grid(row=3, column=0, sticky='ew', pady=(px(6), px(12)))
         self.attach = tk.BooleanVar(value=False)
-        self.replay = self.item['path'] if self.item and not self.item['native'] and not self.item['computer'] else None
+        self.replay = self.item['path'] if self.item and not self.item['computer'] else None
         label = f'선택한 리플레이 첨부 ({self.replay.name})' if self.replay else '리플레이 첨부 (목록에서 멀티플레이 경기를 고르면 켤 수 있습니다)'
         row = ttk.Frame(body, style='Panel.TFrame', padding=(px(12), px(9)))
         row.grid(row=4, column=0, sticky='ew', pady=(0, px(12)))
