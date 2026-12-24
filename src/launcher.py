@@ -1,5 +1,6 @@
 import os
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -13,6 +14,7 @@ from urllib.error import HTTPError
 
 import arena
 import native_replay
+import self_update
 import theme
 from build_order import load_build_order
 from diagnostics import create_report, create_report_zip, game_identity, log_error, record_game_identity
@@ -96,6 +98,8 @@ class Launcher:
         root.after(2000, self.collect)
         root.after(500, self.watch_uploads)
         root.after(3000, self.watch_native)
+        self.update_file = None  # Verified download that waits for an idle moment
+        self.start_update_check()
 
     # ── Layout ─────────────────────────────────────────────────
 
@@ -250,7 +254,12 @@ class Launcher:
             side.rowconfigure(0, weight=1)
         body = self.panel(left, 0, '파일 가져오기', '원본은 그대로 두고 복사합니다. 가져온 파일은 영구저장되고 RTS Arena로 보내지 않습니다.', 330)
         self.buttons(body, ('파일 가져오기', self.import_replay), ('이전 폴더 가져오기', self.migrate))
-        body = self.panel(right, 0, '런처 업데이트', f'현재 버전은 {VERSION}입니다. 새 버전이 있으면 내려받고, 설치된 파일은 그대로 둡니다.', 330)
+        body = self.panel(right, 0, '런처 업데이트', f'현재 버전은 {VERSION}입니다. 게임 중이거나 리플레이를 보내는 중에는 끝날 때까지 기다립니다.', 330)
+        self.update_on = tk.BooleanVar(value=self.store.config.get('auto_update', True))
+        ttk.Checkbutton(body, text='런처를 켤 때 자동으로 업데이트', variable=self.update_on, style='Panel.TCheckbutton',
+                        command=self.toggle_update).pack(anchor='w', pady=(0, px(10)))
+        body = ttk.Frame(body, style='Panel.TFrame')
+        body.pack(anchor='w')
         self.buttons(body, ('업데이트 확인', self.update))
 
     def build_help(self, page):
@@ -664,6 +673,75 @@ class Launcher:
         self.work(lambda: self.store.set_keep(keep),
                   lambda _: self.status.set('저장했습니다. 다음 경기를 기록할 때부터 적용됩니다.'), key='settings')
 
+    # ── Launcher update ────────────────────────────────────────
+
+    def toggle_update(self):
+        self.store.config['auto_update'] = self.update_on.get()
+        self.work(self.store.save, lambda _: self.status.set('설정을 저장했습니다.'))
+
+    def start_update_check(self):
+        """At startup, on its own thread: a slow download never blocks the launcher."""
+        executable = self_update.installed()
+        if executable is None:
+            return
+        self.root.after(15000, lambda: self.clean_previous(executable))
+        if not self.store.config.get('auto_update', True):
+            return
+
+        def check():
+            try:
+                self.update_file = download_latest(self.store.root, skip=self.store.config.get('update_failed'))
+            except Exception as error:  # Offline or no release: keep using this version quietly.
+                log_error(self.store.root, 'auto-update', error)
+        threading.Thread(target=check, name='update-check', daemon=True).start()
+        self.root.after(1000, self.watch_update)
+
+    def clean_previous(self, executable, attempts=10):
+        if not self_update.remove_previous(executable) and attempts:
+            self.root.after(15000, lambda: self.clean_previous(executable, attempts - 1))
+
+    def watch_update(self):
+        if self.update_file is not None and not self.busy and not self.pending and not (
+                self.report_window is not None and self.report_window.winfo_exists()):
+            if self_update.game_running():
+                self.status.set(f'새 버전 {self.update_file.parent.name}을 받았습니다. 게임을 끄면 업데이트합니다.')
+            else:
+                path, self.update_file = self.update_file, None
+                self.install_update(path)
+        self.root.after(3000, self.watch_update)
+
+    def install_update(self, path, asked=False):
+        version, executable = path.parent.name, self_update.installed()
+
+        def run():
+            if self_update.game_running() or not self.uploader.scan_lock.acquire(blocking=False):
+                return False
+            try:
+                self_update.apply(executable, path, version, self.store.root)
+            except self_update.UpdateFailed as error:
+                self.uploader.scan_lock.release()
+                log_error(self.store.root, 'auto-update', error)
+                self.store.config['update_failed'] = version  # Not tried again without a click.
+                self.store.save()
+                return error
+            return True
+
+        def done(result):
+            self.game_button.configure(state='normal')
+            if result is True:
+                self.pending.clear()
+                self.root.after(10, self.root.destroy)
+            elif result is False:
+                self.update_file = path
+                self.status.set(f'새 버전 {version}을 받았습니다. 게임이나 전송이 끝나면 업데이트합니다.')
+                if asked and not self.store.config.get('auto_update', True):
+                    self.root.after(3000, self.watch_update)
+            else:
+                self.status.set(f'새 버전 {version}으로 바꾸지 못해 지금 버전을 계속 사용합니다. {result}')
+        self.game_button.configure(state='disabled')
+        self.work(run, done, key='update')
+        self.status.set(f'새 버전 {version}으로 업데이트합니다. 런처가 곧 다시 시작됩니다.')
+
     def update(self):
         def run():
             try:
@@ -676,10 +754,12 @@ class Launcher:
         def done(path):
             if path is None:
                 messagebox.showinfo('업데이트', '최신 버전을 쓰고 있습니다.')
+            elif self_update.installed() is None:
+                messagebox.showinfo('다운로드 완료', f'새 런처를 받았습니다.\n{path}')
             else:
-                messagebox.showinfo('다운로드 완료', f'새 런처를 받았습니다.\n{path}\n\n지금 런처를 닫고 새 파일을 실행해 주세요. 리플레이는 그대로 유지됩니다.')
-                os.startfile(path.parent)
-        self.work(run, done)
+                self.update_file = None
+                self.install_update(path, asked=True)
+        self.work(run, done, key='update-check')
 
 
 class ReportWindow:
@@ -787,7 +867,10 @@ class ReportWindow:
 def main():
     theme.enable_dpi_awareness()
     root = tk.Tk()
-    Launcher(root)
+    launcher = Launcher(root)
+    root.update()
+    if self_update.report_ready(launcher.store.root, sys.argv[1:]):
+        launcher.status.set(f'런처를 {VERSION} 버전으로 업데이트했습니다.')
     root.mainloop()
 
 

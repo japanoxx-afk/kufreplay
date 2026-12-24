@@ -33,6 +33,37 @@ jobs:
           $title = (Get-Process KUFReplayLauncher | Where-Object MainWindowTitle | Select-Object -First 1).MainWindowTitle
           Get-Process KUFReplayLauncher | Stop-Process -Force
           if ($title -notmatch '\d+\.\d+\.\d+') { throw "Unexpected window: $title" }
+      - name: Update an older launcher to the built one
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed --paths src --distpath build/old --name old tests/update_driver.py
+          if ($LASTEXITCODE -ne 0) { throw 'Driver build failed' }
+          $new = (Get-ChildItem dist -Recurse -Filter KUFReplayLauncher.exe).FullName
+          $version = python -c "import sys; sys.path.insert(0, 'src'); from updater import VERSION; print(VERSION)"
+          $app = Join-Path $env:RUNNER_TEMP 'update app'
+          $data = Join-Path $env:LOCALAPPDATA 'KUFReplay'
+          New-Item -ItemType Directory -Force $app, $data | Out-Null
+          $target = Join-Path $app 'KUFReplayLauncher.exe'
+          function Update($wanted) {
+            Copy-Item build/old/old.exe $target -Force
+            Remove-Item "$target.old" -ErrorAction SilentlyContinue
+            Start-Process $target -ArgumentList "`"$new`"", $wanted, "`"$data`"" -Wait:$false
+            $result = Join-Path $data 'result.txt'
+            for ($i = 0; $i -lt 120 -and -not (Test-Path $result); $i++) { Start-Sleep 1 }
+            $text = Get-Content $result -Raw; Remove-Item $result; Write-Host "Wanted $wanted, result: $text"
+            return $text
+          }
+          if ((Update $version) -ne 'updated') { throw 'Update failed' }
+          if ((Get-FileHash $target).Hash -ne (Get-FileHash $new).Hash) { throw 'Launcher was not replaced' }
+          Start-Sleep 20
+          if (-not (Get-Process KUFReplayLauncher -ErrorAction SilentlyContinue)) { throw 'New launcher is not running' }
+          if (Test-Path "$target.old") { throw 'Old launcher was not removed' }
+          Get-Process KUFReplayLauncher | Stop-Process -Force
+          Start-Sleep 3
+          if ((Update '99.0.0') -eq 'updated') { throw 'A wrong version was accepted' }
+          if ((Get-FileHash $target).Hash -ne (Get-FileHash build/old/old.exe).Hash) { throw 'Old launcher was not restored' }
+          Start-Sleep 3
+          if (Get-Process KUFReplayLauncher -ErrorAction SilentlyContinue) { throw 'Rejected launcher is still running' }
       - uses: actions/upload-artifact@v4
         with:
           name: KUFReplayLauncher

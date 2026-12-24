@@ -34,6 +34,17 @@ class UpdaterTests(unittest.TestCase):
             self.assertIsNone(updater.download_latest('unused'))
             self.assertEqual(call.call_count, 1)
 
+    def test_download_is_reused_and_failed_version_skipped(self):
+        payload = b'MZtest-fixture-only'
+        digest = hashlib.sha256(payload).hexdigest().encode()
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(updater, 'read_url', side_effect=[self.release(digest), digest, payload]):
+                first = updater.download_latest(root)
+            with patch.object(updater, 'read_url', side_effect=[self.release(digest), digest]):
+                self.assertEqual(updater.download_latest(root), first)
+            with patch.object(updater, 'read_url', side_effect=[self.release(digest)]):
+                self.assertIsNone(updater.download_latest(root, skip='9.0.0'))
+
     def test_untrusted_host_rejected_before_request(self):
         with patch.object(updater.urllib.request, 'urlopen') as request:
             with self.assertRaises(ValueError):
