@@ -13,21 +13,20 @@ import native_replay
 ORIGINAL = b'[application]\r\nlanguage = "AUTO"\r\nmultiplayergamemode = 1\r\n'
 
 
-def official(slots, names, players=None):
-    """Layout taken from a real format 2 file of game version 1.5."""
+def official(slots, names, network=1, last=None):
+    """Layout taken from real single and multiplayer format 2 files of game version 1.5."""
     start = bytearray(native_replay.START_SIZE)
-    struct.pack_into('<Q', start, 16, 1798107389)
+    struct.pack_into('<QI2H', start, 16, 1798107389, network, 1, last or len(slots) + 1)
     start[544:544 + 10] = '숲.kfm'.encode('cp949').ljust(10, b'\0')
-    for i in range(11):  # Unused slots look like computers, as in the real file.
-        controller, race = slots[i] if i < len(slots) else (2, 1000)
+    struct.pack_into('<I', start, 812, 30)
+    for i in range(11):  # Unused slots: computer words in single player, remote human words online.
+        controller, race = slots[i] if i < len(slots) else (3 if network else 2, 1000)
         struct.pack_into('<2IHi', start, 839 + i * 14, controller, race, 1, -1)
     for i in range(8):
         name = names[i] if i < len(names) else f'Player{i + 1}'
         start[1122 + i * 64:1122 + i * 64 + 64] = name.encode('cp949').ljust(64, b'\0')
-    game_map = bytearray(b'KUF Map File v0.67'.ljust(64, b'\0'))
-    struct.pack_into('<I', game_map, 0x2c, players or len(slots))
     record = lambda kind, data: struct.pack('<2I', kind, len(data)) + bytes(data)
-    return (b'KUFRPL01' + struct.pack('<I', 2) + bytes(81) + record(1, start) + record(2, game_map) +
+    return (b'KUFRPL01' + struct.pack('<I', 2) + bytes(81) + record(1, start) + record(2, b'KUF Map File v0.67') +
             record(3, bytes(16)) + record(6, struct.pack('<6I', 5972, 0, 0, 0, 1, 1)))
 
 
@@ -43,19 +42,26 @@ class DecodeTests(unittest.TestCase):
         return native_replay.inspect(path)
 
     def test_computer_and_human_matches(self):
-        replay = self.inspect(official([(1, 1000), (2, 2000)], ['seo']))
-        self.assertEqual((replay.map_name, replay.start, replay.ticks), ('숲.kfm', 1798107389, 5972))
-        self.assertTrue(replay.match.excluded)
-        replay = self.inspect(official([(1, 1000), (3, 2000)], ['seo', '상대']))
-        self.assertEqual(replay.match.names, ('seo', '상대'))
+        replay = self.inspect(official([(1, 1000), (2, 2000)], ['seo'], network=0))
+        self.assertEqual((replay.map_name, replay.start, replay.ticks, replay.interval), ('숲.kfm', 1798107389, 5972, 30))
+        self.assertEqual((replay.match.kind, replay.match.computers), ('computer', 1))
+        self.assertTrue(self.inspect(official([(1, 1000)], ['seo'], network=0)).match.excluded)
+        replay = self.inspect(official([(3, 1000), (3, 2000)], ['가', '나']))
+        self.assertEqual(replay.match.names, ('가', '나'))
         self.assertTrue(replay.match.uploadable)
-        self.assertFalse(self.inspect(official([(1, 1000), (3, 2000), (2, 1000)], ['seo', '상대'])).match.uploadable)
+        self.assertTrue(self.inspect(official([(3, 1000), (3, 2000), (2, 1000)], ['가', '나'])).match.excluded)
+
+    def test_spectated_match_lists_only_the_players(self):
+        match = self.inspect(official([(3, 3000), (3, 1000), (3, 2000)], ['관전자', '가', '나'])).match
+        self.assertEqual((match.names, match.humans, match.uploadable), (('가', '나'), 2, True))
+        match = self.inspect(official([(3, 3000), (3, 1000), (2, 2000)], ['관전자', '가'])).match
+        self.assertTrue(match.excluded)
 
     def test_doubtful_files_are_kept_and_not_sent(self):
         good = official([(1, 1000), (3, 2000)], ['seo', '상대'])
         newer = bytearray(good)
         newer[8] = 3
-        for data in (official([(1, 1000), (3, 2000), (3, 1000)], ['seo', '상대']), official([(1, 1000), (7, 1000)], ['a', 'b']),
+        for data in (official([(3, 1000), (3, 2000), (3, 1000)], ['seo', '상대']), official([(1, 1000), (7, 1000)], ['a', 'b']),
                      bytes(newer), good[:-1], good[:200], b''):
             match = self.inspect(data).match
             self.assertEqual(match.kind, 'unknown')

@@ -393,7 +393,7 @@ class Launcher:
                 self.uploader.verdict(path)
             except OSError:
                 continue
-            match, seconds = replay.match, replay.ticks * native_replay.TICK_MS // 1000
+            match, seconds = replay.match, replay.ticks * replay.interval // 1000
             names = ', '.join(match.names) or '이름 정보 없음'
             items.append({'path': path, 'native': True, 'pinned': False, 'compat': '공식 리플레이',
                           'map': Path(replay.map_name).stem or '지도 정보 없음', 'when': info['when'],

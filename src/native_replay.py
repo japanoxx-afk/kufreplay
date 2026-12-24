@@ -23,11 +23,10 @@ EXTENSION = '.kufrpl'
 MAX_INI = 1024 * 1024
 MAX_FILES = 2000
 HEADER = 93                      # Magic, format version, build and app version
-START_SIZE, MAP_HEAD = 1694, 0x30
+START_SIZE = 1694
 # Offsets inside the start record
-MAP_NAME, SLOTS, NAMES = 544, 839, 1122
+MAP_NAME, INTERVAL, SLOTS, NAMES = 544, 812, 839, 1122
 SLOT = struct.Struct('<2IHi')    # controller, race, ready, descriptor
-TICK_MS = 30                     # Approximate: the file has no confirmed interval field.
 SKIPPED_KEEP = 20
 SETTLE_SECONDS = 5
 STAMP = re.compile(r'(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)')
@@ -41,10 +40,11 @@ class NativeReplay:
     map_name: str = ''
     start: float = 0
     ticks: int = 0
+    interval: int = 0  # Milliseconds per tick
 
 
 def inspect(path):
-    """Decode who played from the header, map size and end record of format 2.
+    """Decode who played from the start and end records of format 2.
 
     [u32 kind, u32 size, data] records follow the header: 1 start, 2 map, 3/4/5
     command batches, 6 end. Anything unexpected gives an unknown match, which is
@@ -53,42 +53,44 @@ def inspect(path):
     unknown = NativeReplay(Match('unknown'))
     try:
         with Path(path).open('rb') as stream:
-            head = stream.read(HEADER + 8 + START_SIZE + 8 + MAP_HEAD)
+            head = stream.read(HEADER + 8 + START_SIZE)
             stream.seek(-32, os.SEEK_END)
             tail = stream.read(32)
-        if (len(head) != HEADER + 16 + START_SIZE + MAP_HEAD or not head.startswith(MAGIC) or
+        if (len(head) != HEADER + 8 + START_SIZE or not head.startswith(MAGIC) or
                 struct.unpack_from('<I', head, 8)[0] != 2 or
                 struct.unpack_from('<2I', head, HEADER) != (1, START_SIZE) or
                 struct.unpack_from('<2I', tail) != (6, 24)):
             return unknown
         start = head[HEADER + 8:HEADER + 8 + START_SIZE]
-        kind = struct.unpack_from('<I', head, HEADER + 8 + START_SIZE)[0]
-        game_map = head[-MAP_HEAD:]
-        players = struct.unpack_from('<I', game_map, 0x2c)[0]
-        if kind != 2 or not game_map.startswith(b'KUF Map File') or not 1 <= players <= 8:
+        network, _, last = struct.unpack_from('<I2H', start, 24)
+        interval = struct.unpack_from('<I', start, INTERVAL)[0]
+        if network not in (0, 1) or not 1 <= last <= 9 or not 1 <= interval <= 1000:
             return unknown
         humans = computers = unclear = 0
         names, slots = [], []
-        for slot in range(players):  # Slots beyond the map's player count hold defaults.
+        for slot in range(8):
             controller, race, _, _ = SLOT.unpack_from(start, SLOTS + slot * SLOT.size)
+            name = player_name(start[NAMES + slot * 64:NAMES + (slot + 1) * 64], slot)
+            # Multiplayer leaves unused slots as a remote human called "PlayerN";
+            # the participant count includes one such slot.
+            if network and controller == REMOTE_HUMAN and not name and slot >= last - 1:
+                continue
+            if not network and slot >= last - 1:
+                continue
             slots.append((controller, race))
             if race == OBSERVER_RACE or controller == EMPTY:
                 continue
             if controller == COMPUTER:
                 computers += 1
-            elif controller in (LOCAL_HUMAN, REMOTE_HUMAN):
-                name = player_name(start[NAMES + slot * 64:NAMES + (slot + 1) * 64], slot)
-                if name and name not in names:
-                    humans += 1
-                    names.append(name)
-                else:
-                    unclear += 1
+            elif controller in (LOCAL_HUMAN, REMOTE_HUMAN) and name and name not in names:
+                humans += 1
+                names.append(name)
             else:
                 unclear += 1
-        kind = 'computer' if computers else 'unknown' if unclear else 'humans'
+        kind = 'computer' if computers else 'single' if not network else 'unknown' if unclear else 'humans'
         return NativeReplay(Match(kind, humans, computers, tuple(names), tuple(slots)),
                             start[MAP_NAME:MAP_NAME + 256].split(b'\0', 1)[0].decode('cp949', 'replace'),
-                            struct.unpack_from('<Q', start, 16)[0], struct.unpack_from('<I', tail, 8)[0])
+                            struct.unpack_from('<Q', start, 16)[0], struct.unpack_from('<I', tail, 8)[0], interval)
     except (OSError, struct.error):
         return unknown
 
