@@ -86,4 +86,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           grep -qF "VERSION = '${TAG#v}'" src/updater.py
-          find out -type f -name 'KUFReplayLauncher.exe*' -print0 | xargs -0 gh release create "$TAG" --verify-tag --title "KUF 리플레이 런처 $TAG" --generate-notes
+          # A release published on the web starts as a pre-release without files.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --prerelease --title "KUF 리플레이 런처 $TAG" --generate-notes
+          find out -type f -name 'KUFReplayLauncher.exe*' -print0 | xargs -0 gh release upload "$TAG" --clobber
+          gh release edit "$TAG" --prerelease=false --latest
