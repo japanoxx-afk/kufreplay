@@ -249,7 +249,7 @@ class EngineTests(unittest.TestCase):
             maps=game.parent/'res'/'map'/'Skirmish';maps.mkdir(parents=True)
             (maps/'fixture.kfm').write_bytes(b'fixture-map-data')
             absolute_trace=parse_trace(fixture(directory=(str(maps)+'\\').encode('cp949')))
-            self.assertEqual(resolve_map(game,absolute_trace),maps/'fixture.kfm')
+            self.assertEqual(resolve_map(game,absolute_trace),(maps/'fixture.kfm').resolve())
             source=root/'capture.partial.complete';source.write_bytes(fixture())
             store=Store(root/'library')
             with patch('engine.GAME_HASH',hashlib.sha256(game.read_bytes()).hexdigest()):
