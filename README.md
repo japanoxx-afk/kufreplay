@@ -1,11 +1,11 @@
 # kufreplay
 
-Kingdom Under Fire: War of Heroes(Steam) 리플레이 런처입니다. 현재 버전은 0.4.0입니다.
+Kingdom Under Fire: War of Heroes(Steam) 리플레이 런처입니다. 현재 버전은 0.4.1입니다.
 
 ## 할 수 있는 일
 
 - Steam으로 게임을 실행하고 경기를 기록합니다.
-- 리플레이를 검색하고, 재생하고, 영구저장합니다. 예전 `.kufreplay`는 초반 5분 빌드오더도 볼 수 있습니다.
+- 리플레이를 검색하고, 재생하고, 영구저장합니다. 초반 5분 빌드오더도 볼 수 있습니다. 공식 리플레이에는 보급(인구수) 정보가 없습니다.
 - 사람끼리 한 멀티플레이 경기를 [RTS Arena](https://akansas.synology.me)로 자동 전송합니다.
 - 에러 리포트를 내용 확인 후 RTS Arena로 전송합니다. 전송하지 못하면 파일로 저장합니다.
 
@@ -83,6 +83,6 @@ Visual Studio 2022 C++ 빌드 도구가 필요합니다. 결과는 `dist\<버전
 
 리플레이 전송에는 업로드 토큰이 필요합니다. 빌드할 때 환경변수 `ARENA_UPLOAD_TOKEN`이 있으면 실행 파일에 넣습니다. GitHub Actions에서는 같은 이름의 저장소 Secret을 사용합니다. 토큰이 없는 빌드도 나머지 기능은 모두 작동합니다.
 
-`v0.4.0` 같은 태그를 올리면 GitHub Actions가 테스트와 빌드를 거쳐 릴리스를 만듭니다. 런처는 켤 때 이 릴리스를 확인합니다.
+`v0.4.1` 같은 태그를 올리면 GitHub Actions가 테스트와 빌드를 거쳐 릴리스를 만듭니다. 런처는 켤 때 이 릴리스를 확인합니다.
 
 게임 파일과 사용자 기록은 저장소에 넣지 않습니다. 이전 기록은 [docs/HISTORY.md](docs/HISTORY.md), 32비트 엔진은 [docs/ENGINE_NATIVE.md](docs/ENGINE_NATIVE.md)에 있습니다.

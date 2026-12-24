@@ -465,7 +465,7 @@ class Launcher:
         item = self.current()
         state = self.upload_state(item) if item else ('', '', '')
         allowed = {'play': bool(item) and not item['compat'].startswith(('32비트', '재생 불가', '초기화')),
-                   'build': bool(item) and not item['native'], 'pin': bool(item) and not item['native'],
+                   'build': bool(item), 'pin': bool(item) and not item['native'],
                    'send': state[0] in ('waiting', 'old', 'off'), 'link': bool(state[2])}
         for key, (button, index) in self.actions.items():
             value = 'normal' if allowed[key] else 'disabled'
@@ -537,7 +537,7 @@ class Launcher:
 
     def show_build_order(self):
         item = self.current()
-        if item and not item['native']:
+        if item:
             path = item['path']
             self.work(lambda: load_build_order(path),
                       lambda report: self.build_order_window(path, report), key='build-order:' + str(path))

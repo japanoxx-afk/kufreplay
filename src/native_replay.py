@@ -22,6 +22,7 @@ MAGIC = b'KUFRPL01'
 EXTENSION = '.kufrpl'
 MAX_INI = 1024 * 1024
 MAX_FILES = 2000
+MAX_REPLAY = 128 * 1024 * 1024
 HEADER = 93                      # Magic, format version, build and app version
 START_SIZE = 1694
 # Offsets inside the start record
@@ -93,6 +94,54 @@ def inspect(path):
                             struct.unpack_from('<Q', start, 16)[0], struct.unpack_from('<I', tail, 8)[0], interval)
     except (OSError, struct.error):
         return unknown
+
+
+@dataclass(frozen=True)
+class Commands:
+    """The parts of a replay that build_order.decode_build_order reads."""
+    initial: bytes
+    frames: tuple
+    final: tuple
+    map_name: str
+    player_names: tuple
+
+
+def commands(path, limit_ms):
+    """(Commands, milliseconds per tick) for the opening of a match.
+
+    A command record holds [u32 tick, u32 sender, u32 size, command]; the command
+    has the layout and numbers of the 32-bit game.
+    """
+    path = Path(path)
+    replay = inspect(path)
+    if replay.match.kind == 'unknown' and not replay.interval:
+        raise ValueError('이 리플레이 형식은 빌드오더 분석을 지원하지 않습니다.')
+    if path.stat().st_size > MAX_REPLAY:
+        raise ValueError('리플레이 파일이 너무 커서 빌드오더를 분석할 수 없습니다.')
+    data = path.read_bytes()
+    frames, offset, ended = [], HEADER, False
+    while offset + 8 <= len(data):
+        kind, size = struct.unpack_from('<2I', data, offset)
+        offset += 8
+        if offset + size > len(data):
+            break
+        if kind == 6:
+            ended = True
+            break
+        if kind == 4 and size >= 12:
+            tick, _, length = struct.unpack_from('<3I', data, offset)
+            if length != size - 12:
+                raise ValueError('리플레이 명령 기록이 손상되었습니다.')
+            if tick * replay.interval > limit_ms:
+                ended = True
+                break
+            frames.append(((tick,), ((tick, 0, 0, data[offset + 12:offset + size]),), None))
+        offset += size
+    if not ended:
+        raise ValueError('리플레이 명령 기록이 손상되었습니다.')
+    start = data[HEADER + 8:HEADER + 8 + START_SIZE]
+    names = tuple(player_name(start[NAMES + slot * 64:NAMES + (slot + 1) * 64], slot) for slot in range(8))
+    return Commands(bytes(4), tuple(frames), (replay.ticks,), replay.map_name, names), replay.interval
 
 
 def set_aside(game, root, since, extra=None):
