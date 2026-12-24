@@ -27,12 +27,16 @@ def fixture(directory=b'res\\map\\Skirmish\\', name=b'fixture.kfm', network_mode
             record(3,struct.pack('<4I',1,0,0,4)+b'\x05\x00\x00\x00')+
             record(4,STATE.pack(1,1,1,107))+record(5,STATE.pack(2,1,1,110)))
 
-def network_fixture():
+def network_fixture(other=3,names=()):
     values=[1,0,1,3,0,123,45,54]
-    for i in range(11): values.extend([1 if i==0 else 2,1000,1,1])
+    for i in range(11): values.extend([1 if i==0 else other,1000,1,1])
     boot=BOOTSTRAP.pack(*values,b'\x01\x01\x00\x01'+bytes(12))
     raw=fixture(network_mode=1);start=8+8+INITIAL_SIZE
-    return raw[:start]+record(8,boot)+raw[start:]
+    return raw[:start]+names_record(names)+record(8,boot)+raw[start:]
+
+def names_record(names):
+    if not names: return b''
+    return record(9,struct.pack('<I',1)+b''.join(n.encode('cp949').ljust(64,b'\0') for n in (list(names)+['']*8)[:8]))
 
 class EngineTests(unittest.TestCase):
     def test_player_names_preserve_simulation_and_legacy_records(self):
@@ -293,6 +297,34 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(list(inbox.glob('*.rejected')))
             self.assertEqual(collect_completed('unused',store),([],[]))
 
+    def excluded_capture(self, raw, name):
+        with tempfile.TemporaryDirectory() as root:
+            root=Path(root);store=Store(root/'store');inbox=store.root/'CaptureInbox';inbox.mkdir()
+            source=inbox/name;source.write_bytes(raw)
+            (inbox/'54321_1.partial.population').write_bytes(b'KUFPOP01')
+            (inbox/'54321_2.partial.population').write_bytes(b'KUFPOP01')
+            with patch('engine.process_alive',return_value=False):
+                self.assertEqual(collect_completed('unused',store),([],[]))
+                self.assertEqual(collect_completed('unused',store),([],[]))
+            self.assertFalse(source.exists())
+            self.assertEqual(store.listing(),[])
+            self.assertEqual(sorted(p.name for p in inbox.iterdir()),
+                             ['54321_1.partial'+name[len('54321_1.partial'):]+'.skipped','54321_2.partial.population'])
+            self.assertIn('match-skipped',(store.root/'Errors/launcher-errors.log').read_text(encoding='utf-8'))
+
+    def test_matches_with_computers_never_become_replays(self):
+        computer=network_fixture(other=2,names=('one','two'))
+        for raw in (computer,fixture()):
+            self.excluded_capture(raw,'54321_1.partial.complete')
+            self.excluded_capture(raw[:-24],'54321_1.partial') # Crash recovery obeys the same rule.
+
+    def test_skipped_captures_are_bounded(self):
+        with tempfile.TemporaryDirectory() as root:
+            store=Store(root);inbox=store.root/'CaptureInbox';inbox.mkdir()
+            for i in range(6): (inbox/f'1_{i}.partial.complete').write_bytes(fixture())
+            self.assertEqual(collect_completed('unused',store),([],[]))
+            self.assertEqual(len(list(inbox.iterdir())),3)
+
     def test_recover_closed_prefix_preserves_source_and_cutoff_state(self):
         with tempfile.TemporaryDirectory() as root:
             root=Path(root);game=root/'game'/'KingdomUnderFire.exe'
@@ -324,7 +356,7 @@ class EngineTests(unittest.TestCase):
             (maps/'fixture.kfm').write_bytes(b'fixture-map-data')
             store=Store(root/'store');inbox=store.root/'CaptureInbox';inbox.mkdir()
             source=inbox/'54321_1.partial';second=(2,1,1,110)
-            source.write_bytes(fixture()[:-24]+record(2,STATE.pack(*second))+record(4,STATE.pack(*second))+struct.pack('<2I',2,16)+b'xx')
+            source.write_bytes(network_fixture()[:-24]+record(2,STATE.pack(*second))+record(4,STATE.pack(*second))+struct.pack('<2I',2,16)+b'xx')
             with patch('engine.GAME_HASH',hashlib.sha256(game.read_bytes()).hexdigest()):
                 with patch('engine.process_alive',return_value=True):
                     self.assertEqual(collect_completed(game,store),([],[]))
