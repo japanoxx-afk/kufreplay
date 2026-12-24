@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 
 import arena
 import native_replay
+import replay_toolbar
 import self_update
 import theme
 from build_order import load_build_order
@@ -34,7 +35,7 @@ NATIVE_SHORTCUTS = [
     ('Space', '일시정지 / 다시 재생'),
     ('< / >', '10초 뒤로 / 10초 앞으로'),
     ('[ / ]  또는  - / +', '재생 속도 낮춤 / 높임 (0.5배속 ~ 8배속)'),
-    ('H', '재생 도구 막대 숨김 / 보임'),
+    ('H', '시간·진행 표시 숨김 / 보임'),
     ('Esc', '재생 끝내기 (재생 중에는 3초 안에 두 번)'),
 ]
 LEGACY_SHORTCUTS = [
@@ -98,6 +99,7 @@ class Launcher:
         root.after(2000, self.collect)
         root.after(500, self.watch_uploads)
         root.after(3000, self.watch_native)
+        self.toolbar_thread = None
         self.update_file = None  # Verified download that waits for an idle moment
         self.start_update_check()
 
@@ -237,6 +239,10 @@ class Launcher:
         ttk.Checkbutton(body, text='컴퓨터가 있는 새 경기는 게임의 리플레이 목록에서 빼기 (최근 20개는 Skipped 폴더에 보관)',
                         variable=self.skip_on, style='Panel.TCheckbutton', command=self.toggle_native).grid(
             row=3, column=0, columnspan=2, sticky='w', pady=(px(6), 0))
+        self.toolbar_on = tk.BooleanVar(value=self.store.config.get('hide_toolbar', True))
+        ttk.Checkbutton(body, text='공식 리플레이를 재생할 때 시간·진행 표시 숨기기 (게임에서 H 키로 다시 표시)',
+                        variable=self.toolbar_on, style='Panel.TCheckbutton', command=self.toggle_toolbar).grid(
+            row=4, column=0, columnspan=2, sticky='w', pady=(px(6), 0))
         body = self.panel(page, 2, '보관', '최근 경기만 남기고 오래된 .kufreplay 파일은 자동으로 지웁니다. '
                                         '영구저장한 경기와 게임의 공식 리플레이는 지우지 않습니다.')
         ttk.Label(body, text='최근 경기 보관 개수', style='Panel.TLabel').pack(side='left')
@@ -257,9 +263,7 @@ class Launcher:
         body = self.panel(right, 0, '런처 업데이트', f'현재 버전은 {VERSION}입니다. 게임 중이거나 리플레이를 보내는 중에는 끝날 때까지 기다립니다.', 330)
         self.update_on = tk.BooleanVar(value=self.store.config.get('auto_update', True))
         ttk.Checkbutton(body, text='런처를 켤 때 자동으로 업데이트', variable=self.update_on, style='Panel.TCheckbutton',
-                        command=self.toggle_update).pack(anchor='w', pady=(0, px(10)))
-        body = ttk.Frame(body, style='Panel.TFrame')
-        body.pack(anchor='w')
+                        command=self.toggle_update).pack(side='right')
         self.buttons(body, ('업데이트 확인', self.update))
 
     def build_help(self, page):
@@ -492,11 +496,33 @@ class Launcher:
             return
         path, game = item['path'], self.game_path.get()
         if item['native']:
-            self.work(lambda: native_replay.play(path),
-                      lambda _: self.status.set('Steam에 리플레이 재생을 요청했습니다.'), key='launch')
+            self.play_native(path, game)
         else:
             self.work(lambda: launch_engine(game, self.store, mode='steam-play', replay=path),
                       lambda pid: self.status.set(f'리플레이를 불러오는 중입니다. (PID {pid})'), key='launch')
+
+    def play_native(self, path, game):
+        hide = self.store.config.get('hide_toolbar', True)
+
+        def run():
+            offset = replay_toolbar.log_size(game)
+            native_replay.play(path)
+            if hide and not (self.toolbar_thread and self.toolbar_thread.is_alive()):
+                self.toolbar_thread = threading.Thread(target=self.hide_toolbar, args=(game, offset), daemon=True)
+                self.toolbar_thread.start()
+        self.work(run, lambda _: self.status.set(
+            '리플레이를 불러오는 중입니다. 게임에서 [ 와 ] 키는 배속, Space는 일시정지, < 와 > 는 10초 이동, H는 진행 표시입니다.'),
+            key='launch')
+
+    def hide_toolbar(self, game, offset):
+        try:
+            replay_toolbar.hide(game, offset)
+        except Exception as error:  # Only a convenience: H still works by hand.
+            log_error(self.store.root, 'replay-toolbar', error)
+
+    def toggle_toolbar(self):
+        self.store.config['hide_toolbar'] = self.toolbar_on.get()
+        self.work(self.store.save, lambda _: self.status.set('설정을 저장했습니다.'))
 
     def toggle_pin(self):
         item = self.current()
@@ -702,6 +728,7 @@ class Launcher:
 
     def watch_update(self):
         if self.update_file is not None and not self.busy and not self.pending and not (
+                self.toolbar_thread and self.toolbar_thread.is_alive()) and not (
                 self.report_window is not None and self.report_window.winfo_exists()):
             if self_update.game_running():
                 self.status.set(f'새 버전 {self.update_file.parent.name}을 받았습니다. 게임을 끄면 업데이트합니다.')
