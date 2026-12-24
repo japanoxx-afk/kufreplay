@@ -1,163 +1,257 @@
 import os
 import queue
 import threading
-from datetime import datetime
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+import traceback
+import webbrowser
+from datetime import datetime
 from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
 from urllib.error import HTTPError
-from replay_store import Store
-from updater import VERSION, download_latest
-from engine import ADAPTER, launch_engine, collect_completed, process_alive, replay_time
-from diagnostics import create_report, create_report_zip, log_error
+
+import arena
+import native_replay
+import theme
 from build_order import load_build_order
+from diagnostics import create_report, create_report_zip, game_identity, log_error, record_game_identity
+from engine import (ADAPTER, X64_MACHINE, archive_engine_log, collect_completed, launch_engine, process_alive,
+                    replay_time)
+from match_policy import inspect_replay
+from replay_store import Store
+from steam_launch import launch_steam_game
+from updater import VERSION, download_latest
 
 DEFAULT_GAME = Path(r'C:\Program Files (x86)\Steam\steamapps\common\Kingdom Under Fire War of Heroes\KingdomUnderFire.exe')
+FILTERS = ('전체', '멀티플레이', '영구저장', '전송 대기', '공식 리플레이')
+COLUMNS = [('date', '경기 시각', 150, False), ('map', '지도', 170, True), ('players', '플레이어', 240, True),
+           ('duration', '길이', 65, False), ('pin', '영구저장', 70, False), ('upload', 'RTS Arena', 110, False),
+           ('compat', '재생', 160, False)]
+NATIVE_SHORTCUTS = [
+    ('Space', '일시정지 / 다시 재생'),
+    ('< / >', '10초 뒤로 / 10초 앞으로'),
+    ('[ / ]  또는  - / +', '재생 속도 낮춤 / 높임 (0.5배속 ~ 8배속)'),
+    ('H', '재생 도구 막대 숨김 / 보임'),
+    ('Esc', '재생 끝내기 (재생 중에는 3초 안에 두 번)'),
+]
+LEGACY_SHORTCUTS = [
+    ('1 / 2 / 4', '재생 속도: 1배속 / 2배속 / 4배속'),
+    ('I', '자원현황판 표시 / 숨기기'),
+    ('U', '오른쪽 HUD·영웅 현황·업그레이드 알림 표시 / 숨기기'),
+    ('H', '영웅 초상화·체력·마나 현황 표시 / 숨기기'),
+    ('T', '배속·경과시간·전체시간 표시 / 숨기기'),
+    ('Ctrl + C', '선택한 유닛 추적 / 추적 해제'),
+    ('Esc', '리플레이 종료 확인'),
+]
+
 
 class Launcher:
     def __init__(self, root):
         self.root = root
         self.store = Store()
+        self.uploader = arena.ReplayUploader(self.store)
         self.events = queue.Queue()
         self.busy = False
         self.pending = []
         self.work_key = None
-        self.rows = {}
-        self.shortcut_window = None
-        root.title(f'KUF 리플레이 런처 {VERSION}')
-        root.geometry('1120x620')
-        root.minsize(840, 560)
-        outer = ttk.Frame(root, padding=18)
-        outer.pack(fill='both', expand=True)
-        ttk.Label(outer, text='KINGDOM UNDER FIRE · REPLAY', font=('Segoe UI', 18, 'bold')).pack(anchor='w')
-        ttk.Label(outer, text='싱글·멀티 자동 기록 · 관전자 자동 재생(실험용) · 멀티 실전 검증 중', foreground='#b45309').pack(anchor='w', pady=(6, 14))
-        game = ttk.Frame(outer)
-        game.pack(fill='x')
+        self.items = []           # Everything on this PC, before search and filter
+        self.rows = {}            # Tree row -> item
+        self.report_window = None
+        self.upload_revision = -1
         self.game_path = tk.StringVar(value=self.store.config.get('game_path', str(DEFAULT_GAME)))
-        ttk.Entry(game, textvariable=self.game_path).pack(side='left', fill='x', expand=True)
-        ttk.Button(game, text='게임 경로', command=self.pick_game).pack(side='left', padx=5)
-        ttk.Label(outer, text='Steam 실행 + 싱글·멀티 자동 기록 · 실행 중인 게임은 먼저 닫으세요 · 계정 안내창은 ‘아니요’').pack(anchor='w', pady=(8,0))
-        controls = ttk.Frame(outer)
-        controls.pack(fill='x', pady=14)
-        for title, fn in [('폴더 열기', self.open_folder), ('리플레이 가져오기', self.import_replay), ('기존 폴더 이전', self.migrate), ('새로고침', self.refresh), ('런처 업데이트', self.update)]:
-            ttk.Button(controls, text=title, command=fn).pack(side='left', padx=(0, 6))
-        reports = ttk.Frame(outer)
-        reports.pack(fill='x', pady=(0, 10))
-        ttk.Button(reports, text='에러리포트 저장 (ZIP)', command=self.export_report_zip).pack(side='left')
-        ttk.Button(reports, text='에러코드 폴더 열기', command=self.open_errors).pack(side='left', padx=6)
-        ttk.Label(reports, text='선택 리플레이와 최근 원본 기록·진단 로그를 ZIP으로 저장').pack(side='left', padx=6)
-        settings = ttk.Frame(outer)
-        settings.pack(fill='x', pady=(0, 10))
-        ttk.Label(settings, text='최근 자동 기록 보관 개수').pack(side='left')
-        self.keep = tk.StringVar(value=str(self.store.config['keep']))
-        ttk.Spinbox(settings, from_=1, to=10000, width=6, textvariable=self.keep).pack(side='left', padx=8)
-        ttk.Button(settings, text='설정 저장', command=self.save_settings).pack(side='left')
-        ttk.Label(settings, text='영구저장 경기는 자동 삭제에서 제외').pack(side='left', padx=16)
-        frame = ttk.Frame(outer)
-        frame.pack(fill='both', expand=True)
-        self.tree = ttk.Treeview(frame, columns=('date', 'map', 'players', 'duration', 'pin', 'compat'), show='headings', selectmode='browse')
-        for col, label, width in [('date','기록 시각',165), ('map','지도',190), ('players','플레이어',245), ('duration','길이',65), ('pin','영구저장',65), ('compat','재생 상태',270)]:
-            self.tree.heading(col, text=label)
-            self.tree.column(col, width=width)
-        self.tree.pack(side='left', fill='both', expand=True)
-        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.tree.yview)
-        scroll.pack(side='right', fill='y')
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.bind('<Double-1>', lambda _: self.play())
-        self.build_menu = tk.Menu(root, tearoff=False)
-        self.build_menu.add_command(label='빌드오더 보기', command=self.show_build_order)
-        self.tree.bind('<Button-3>', self.build_context_menu)
-        actions = ttk.Frame(outer)
-        actions.pack(fill='x', pady=10)
-        ttk.Button(actions, text='선택 리플레이 재생', command=self.play).pack(side='left')
-        ttk.Button(actions, text='빌드오더 보기', command=self.show_build_order).pack(side='left', padx=(8, 0))
-        ttk.Button(actions, text='영구저장 / 해제', command=self.toggle_pin).pack(side='left', padx=8)
-        ttk.Button(actions, text='단축키 매뉴얼', command=self.show_shortcuts).pack(side='left', padx=(0, 8))
-        self.game_button = ttk.Button(actions, text='게임 실행 (Steam)', command=self.start_game)
-        self.game_button.pack(side='right')
-        self.status = tk.StringVar(value=f'저장 폴더: {self.store.replays}')
-        ttk.Label(outer, textvariable=self.status, wraplength=930).pack(anchor='w')
-        self.work(self.store.listing, self.render)
+        root.title(f'킹덤언더파이어 리플레이 런처 {VERSION}')
+        self.px = theme.apply(root)
+        root.geometry(f'{self.px(1240)}x{self.px(740)}')
+        root.minsize(self.px(1000), self.px(620))
+        theme.dark_title_bar(root)
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(0, weight=1)
+        self.status = tk.StringVar(value='')
+        self.pages, self.nav = {}, {}
+        self.build_sidebar()
+        self.content = ttk.Frame(root, padding=(self.px(26), self.px(22), self.px(26), self.px(12)))
+        self.content.grid(row=0, column=1, sticky='nsew')
+        self.content.columnconfigure(0, weight=1)
+        self.content.rowconfigure(0, weight=1)
+        for name, build in (('replays', self.build_replays), ('arena', self.build_arena),
+                            ('settings', self.build_settings), ('help', self.build_help)):
+            page = ttk.Frame(self.content)
+            page.grid(row=0, column=0, sticky='nsew')
+            page.columnconfigure(0, weight=1)
+            self.pages[name] = page
+            build(page)
+        ttk.Label(self.content, textvariable=self.status, style='Muted.TLabel').grid(
+            row=1, column=0, sticky='ew', pady=(self.px(10), 0))
+        self.show_page('replays')
+        self.check_game()
+        self.uploader.start()
         root.after(100, self.poll)
         root.after(2000, self.collect)
+        root.after(500, self.watch_uploads)
 
-    def build_context_menu(self, event):
-        row = self.tree.identify_row(event.y)
-        if not row:
-            return
-        self.tree.selection_set(row)
-        self.tree.focus(row)
-        try:
-            self.build_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.build_menu.grab_release()
+    # ── Layout ─────────────────────────────────────────────────
 
-    def show_build_order(self):
-        item = self.selected()
-        if not item:
-            return
-        path = item[0]
-        self.work(lambda: load_build_order(path),
-                  lambda report: self.build_order_window(path, report), key='build-order:'+str(path))
+    def build_sidebar(self):
+        px = self.px
+        side = ttk.Frame(self.root, style='Side.TFrame', padding=(px(12), px(22), px(12), px(16)), width=px(216))
+        side.grid(row=0, column=0, sticky='nsew')
+        side.pack_propagate(False)
+        ttk.Label(side, text='킹덤언더파이어', style='Brand.TLabel').pack(anchor='w', padx=px(8))
+        ttk.Label(side, text='리플레이 런처', style='SideMuted.TLabel').pack(anchor='w', padx=px(8), pady=(px(2), px(20)))
+        self.game_button = ttk.Button(side, text='게임 실행', style='Play.TButton', command=self.start_game)
+        self.game_button.pack(fill='x', pady=(0, px(22)))
+        for name, title in (('replays', '리플레이'), ('arena', 'RTS Arena'), ('settings', '설정'), ('help', '도움말')):
+            button = ttk.Button(side, text=title, style='Nav.TButton', command=lambda n=name: self.show_page(n))
+            button.pack(fill='x', pady=px(1))
+            self.nav[name] = button
+        ttk.Label(side, text=f'버전 {VERSION}', style='SideMuted.TLabel').pack(side='bottom', anchor='w', padx=px(8))
 
-    def build_order_window(self, path, report):
-        from build_order_view import show_window
-        return show_window(self.root, path, report, Path(self.game_path.get()) if hasattr(self, "game_path") else DEFAULT_GAME)
+    def show_page(self, name):
+        self.pages[name].tkraise()
+        for key, button in self.nav.items():
+            button.configure(style='NavOn.TButton' if key == name else 'Nav.TButton')
 
-    def show_shortcuts(self):
-        if self.shortcut_window is not None and self.shortcut_window.winfo_exists():
-            self.shortcut_window.deiconify()
-            self.shortcut_window.lift()
-            self.shortcut_window.focus_set()
-            return
-        window = tk.Toplevel(self.root)
-        self.shortcut_window = window
-        window.title('리플레이 단축키 매뉴얼')
-        window.transient(self.root)
-        window.resizable(False, False)
-        body = ttk.Frame(window, padding=20)
-        body.pack(fill='both', expand=True)
-        ttk.Label(body, text='리플레이 단축키', font=('Segoe UI', 15, 'bold')).grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 12))
-        shortcuts = [
-            ('1 / 2 / 4', '재생 속도: 1배속 / 2배속 / 4배속'),
-            ('I', '자원현황판 표시 / 숨기기'),
-            ('U', '오른쪽 HUD·영웅 현황·업그레이드 알림 표시 / 숨기기'),
-            ('H', '영웅 초상화·체력·마나 현황 표시 / 숨기기'),
-            ('T', '배속·경과시간·전체시간 표시 / 숨기기'),
-            ('Ctrl + C', '선택한 유닛을 화면 중앙으로 추적 / 추적 해제'),
-            ('Esc', '리플레이 종료 확인: 예 = 종료, 아니요 = 계속 재생'),
-            ('마우스 클릭', '유닛·건물 선택 및 정보 확인'),
-            ('미니맵 클릭', '해당 지도 위치로 카메라 이동'),
-        ]
-        for row, (key, description) in enumerate(shortcuts, start=1):
-            ttk.Label(body, text=key, font=('Segoe UI', 10, 'bold')).grid(row=row, column=0, sticky='w', padx=(0, 22), pady=6)
-            ttk.Label(body, text=description).grid(row=row, column=1, sticky='w', pady=6)
-        ttk.Separator(body).grid(row=10, column=0, columnspan=2, sticky='ew', pady=12)
-        ttk.Label(body, text='게임 창에 포커스를 둔 상태에서 사용하세요.\nCtrl+C는 유닛 선택 후 사용하며, 지도 끝에서는 카메라 이동 범위가 제한됩니다.\nU로 HUD를 숨기면 시간·영웅·업그레이드 알림도 숨겨집니다. O키는 리플레이에서 비활성화됩니다.', wraplength=570).grid(row=11, column=0, columnspan=2, sticky='w')
-        ttk.Button(body, text='닫기', command=window.destroy).grid(row=12, column=0, columnspan=2, sticky='e', pady=(16, 0))
-        window.bind('<Escape>', lambda event: window.destroy())
+    def heading(self, page, title, subtitle):
+        box = ttk.Frame(page)
+        box.grid(row=0, column=0, sticky='ew', pady=(0, self.px(16)))
+        ttk.Label(box, text=title, style='Title.TLabel').pack(anchor='w')
+        label = ttk.Label(box, text=subtitle, style='Muted.TLabel')
+        label.pack(anchor='w', pady=(self.px(3), 0))
+        return label
 
-    def collect(self):
-        inbox = self.store.root/'CaptureInbox'
-        needs_collection = any(inbox.glob('*.partial.complete'))
-        if not needs_collection and not self.busy:
-            for capture in inbox.glob('*.partial'):
-                pid = capture.name.split('_', 1)[0]
-                if pid.isdecimal() and not process_alive(int(pid)):
-                    needs_collection = True
-                    break
-        if not self.busy and not self.pending and needs_collection:
-            game_path = self.game_path.get()
-            def run():
-                completed, errors=collect_completed(game_path,self.store)
-                return self.store.listing(), completed, errors
-            def done(result):
-                items, completed, errors=result
-                for error in errors: log_error(self.store.root,'capture-validation',error)
-                self.render(items)
-                self.status.set(f'{len(completed)}개 자동 저장' if not errors else '기록 검증 실패: '+ '; '.join(errors))
-            self.work(run,done,key='collect',background=True)
-        self.root.after(2000,self.collect)
+    def panel(self, page, row, title, text='', wrap=880):
+        px = self.px
+        box = ttk.Frame(page, style='Panel.TFrame', padding=(px(20), px(16)))
+        box.grid(row=row, column=0, sticky='nsew', pady=(0, px(12)))
+        box.columnconfigure(0, weight=1)
+        ttk.Label(box, text=title, style='PanelTitle.TLabel').grid(row=0, column=0, sticky='w')
+        if text:
+            ttk.Label(box, text=text, style='PanelMuted.TLabel', wraplength=px(wrap), justify='left').grid(
+                row=1, column=0, sticky='w', pady=(px(4), 0))
+        body = ttk.Frame(box, style='Panel.TFrame')
+        body.grid(row=2, column=0, sticky='ew', pady=(px(12), 0))
+        return body
+
+    def buttons(self, parent, *entries):
+        for index, (title, command) in enumerate(entries):
+            ttk.Button(parent, text=title, command=command).pack(side='left', padx=(0 if index == 0 else self.px(8), 0))
+
+    def build_replays(self, page):
+        px = self.px
+        self.count = self.heading(page, '리플레이', ' ')
+        page.rowconfigure(2, weight=1)
+        bar = ttk.Frame(page)
+        bar.grid(row=1, column=0, sticky='ew', pady=(0, px(12)))
+        ttk.Label(bar, text='검색').pack(side='left', padx=(0, px(8)))
+        self.search = tk.StringVar()
+        self.search.trace_add('write', lambda *_: self.redraw())
+        ttk.Entry(bar, textvariable=self.search, width=30).pack(side='left')
+        self.filter = tk.StringVar(value=FILTERS[0])
+        choice = ttk.Combobox(bar, textvariable=self.filter, values=FILTERS, state='readonly', width=14)
+        choice.pack(side='left', padx=px(8))
+        choice.bind('<<ComboboxSelected>>', lambda _: self.redraw())
+        ttk.Button(bar, text='폴더 열기', command=self.open_folder).pack(side='right')
+        ttk.Button(bar, text='새로고침', command=self.refresh).pack(side='right', padx=px(8))
+
+        frame = ttk.Frame(page, style='Panel.TFrame')
+        frame.grid(row=2, column=0, sticky='nsew')
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(frame, columns=[c[0] for c in COLUMNS], show='headings', selectmode='browse')
+        for name, title, width, stretch in COLUMNS:
+            anchor = 'center' if name in ('duration', 'pin', 'upload') else 'w'
+            self.tree.heading(name, text=title, anchor=anchor)
+            self.tree.column(name, width=px(width), minwidth=px(50), stretch=stretch, anchor=anchor)
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        self.tree.tag_configure('blocked', foreground=theme.MUTED)
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.tree.yview)
+        scroll.grid(row=0, column=1, sticky='ns')
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.bind('<Double-1>', lambda event: self.play() if self.tree.identify_row(event.y) else None)
+        self.tree.bind('<Return>', lambda _: self.play())
+        self.tree.bind('<<TreeviewSelect>>', lambda _: self.update_actions())
+        self.tree.bind('<Button-3>', self.context_menu)
+        self.empty = ttk.Label(frame, style='PanelMuted.TLabel', justify='center')
+
+        actions = ttk.Frame(page)
+        actions.grid(row=3, column=0, sticky='ew', pady=(px(12), 0))
+        self.actions = {}
+        self.menu = tk.Menu(self.root, tearoff=False, bg=theme.FIELD, fg=theme.TEXT, activebackground=theme.SELECT,
+                            activeforeground=theme.TEXT, disabledforeground='#737a89', relief='flat', borderwidth=1)
+        for index, (key, title, command) in enumerate((
+                ('play', '재생', self.play), ('build', '빌드오더', self.show_build_order),
+                ('pin', '영구저장', self.toggle_pin), ('send', 'RTS Arena로 보내기', self.send_selected),
+                ('link', '사이트에서 보기', self.open_match))):
+            button = ttk.Button(actions, text=title, command=command,
+                                style='Accent.TButton' if key == 'play' else 'TButton')
+            button.pack(side='left', padx=(0, px(8)))
+            self.actions[key] = (button, index)
+            self.menu.add_command(label=title, command=command)
+        self.update_actions()
+
+    def build_arena(self, page):
+        px = self.px
+        self.heading(page, 'RTS Arena', '멀티플레이 전적과 에러 리포트를 보내는 사이트')
+        body = self.panel(page, 1, '멀티플레이 리플레이 자동 전송',
+                          '사람끼리 한 멀티플레이 경기만 보냅니다. 컴퓨터가 있는 경기, 싱글플레이, 다른 사람에게서 가져온 '
+                          '파일은 보내지 않습니다. 보낸 리플레이의 플레이어 이름과 경기 내용은 사이트에 공개됩니다.')
+        self.upload_on = tk.BooleanVar(value=self.uploader.enabled)
+        ttk.Checkbutton(body, text='경기가 끝나면 자동으로 보내기', variable=self.upload_on,
+                        style='Panel.TCheckbutton', command=self.toggle_upload).pack(anchor='w')
+        self.upload_status = ttk.Label(body, style='PanelMuted.TLabel', wraplength=px(880), justify='left')
+        self.upload_status.pack(anchor='w', pady=(px(8), px(12)))
+        row = ttk.Frame(body, style='Panel.TFrame')
+        row.pack(anchor='w')
+        self.buttons(row, ('지금 확인', self.upload_now), ('RTS Arena 열기', self.open_site))
+        body = self.panel(page, 2, '에러 리포트',
+                          '게임이나 런처에 문제가 생기면 로그와 게임 버전을 보내 주세요. 보내기 전에 내용을 볼 수 있습니다.')
+        self.buttons(body, ('에러 리포트 보내기', self.open_report), ('ZIP으로 저장', self.export_report_zip),
+                     ('로그 폴더 열기', self.open_errors))
+
+    def build_settings(self, page):
+        px = self.px
+        self.heading(page, '설정', '저장 위치와 기록 방법')
+        body = self.panel(page, 1, '게임', 'Steam에 설치된 KingdomUnderFire.exe의 위치입니다.')
+        body.columnconfigure(0, weight=1)
+        ttk.Entry(body, textvariable=self.game_path, state='readonly').grid(row=0, column=0, sticky='ew')
+        ttk.Button(body, text='찾아보기', command=self.pick_game).grid(row=0, column=1, padx=(px(8), 0))
+        self.game_state = ttk.Label(body, style='PanelMuted.TLabel', text='게임 버전을 확인하는 중입니다.')
+        self.game_state.grid(row=1, column=0, columnspan=2, sticky='w', pady=(px(8), 0))
+        self.native_on = tk.BooleanVar(value=self.store.config.get('native_record', True))
+        ttk.Checkbutton(body, text='64비트 게임을 실행할 때 게임의 공식 리플레이 기록 켜기 (res\\kufmain.ini의 replay 값 변경)',
+                        variable=self.native_on, style='Panel.TCheckbutton', command=self.toggle_native).grid(
+            row=2, column=0, columnspan=2, sticky='w', pady=(px(12), 0))
+        body = self.panel(page, 2, '보관', '최근 경기만 남기고 오래된 .kufreplay 파일은 자동으로 지웁니다. '
+                                        '영구저장한 경기와 게임의 공식 리플레이는 지우지 않습니다.')
+        ttk.Label(body, text='최근 경기 보관 개수', style='Panel.TLabel').pack(side='left')
+        self.keep = tk.StringVar(value=str(self.store.config['keep']))
+        ttk.Spinbox(body, from_=1, to=10000, width=7, textvariable=self.keep).pack(side='left', padx=px(10))
+        ttk.Button(body, text='저장', command=self.save_settings).pack(side='left')
+        pair = ttk.Frame(page)
+        pair.grid(row=3, column=0, sticky='ew')
+        pair.columnconfigure((0, 2), weight=1, uniform='pair')
+        pair.columnconfigure(1, minsize=px(12))
+        left, right = ttk.Frame(pair), ttk.Frame(pair)
+        for column, side in ((0, left), (2, right)):
+            side.grid(row=0, column=column, sticky='nsew')
+            side.columnconfigure(0, weight=1)
+            side.rowconfigure(0, weight=1)
+        body = self.panel(left, 0, '파일 가져오기', '원본은 그대로 두고 복사합니다. 가져온 파일은 영구저장되고 RTS Arena로 보내지 않습니다.', 330)
+        self.buttons(body, ('파일 가져오기', self.import_replay), ('이전 폴더 가져오기', self.migrate))
+        body = self.panel(right, 0, '런처 업데이트', f'현재 버전은 {VERSION}입니다. 새 버전이 있으면 내려받고, 설치된 파일은 그대로 둡니다.', 330)
+        self.buttons(body, ('업데이트 확인', self.update))
+
+    def build_help(self, page):
+        px = self.px
+        self.heading(page, '도움말', '게임 창을 누른 상태에서 사용하는 재생 단축키')
+        for row, (title, shortcuts) in enumerate((('공식 리플레이 (64비트 게임)', NATIVE_SHORTCUTS),
+                                                  ('예전 리플레이 (32비트 게임)', LEGACY_SHORTCUTS)), 1):
+            body = self.panel(page, row, title)
+            for line, (key, text) in enumerate(shortcuts):
+                ttk.Label(body, text=key, style='Key.TLabel', width=20).grid(row=line, column=0, sticky='w', pady=px(3))
+                ttk.Label(body, text=text, style='Panel.TLabel').grid(row=line, column=1, sticky='w', pady=px(3))
+
+    # ── Background work ────────────────────────────────────────
 
     def work(self, fn, done, key=None, background=False):
         if self.busy:
@@ -166,11 +260,13 @@ class Launcher:
             if key and (key == self.work_key or any(job[2] == key for job in self.pending)):
                 return
             self.pending.append((fn, done, key))
-            self.status.set('요청을 대기열에 넣었습니다. 현재 작업이 끝나면 자동으로 처리합니다.')
+            self.status.set('앞의 작업이 끝나면 이어서 처리합니다.')
             return
         self.busy = True
         self.work_key = key
-        self.status.set('작업 중… 검증 / 디스크 작업을 별도 스레드에서 처리합니다.')
+        if not background:
+            self.status.set('작업 중입니다.')
+
         def worker():
             try:
                 self.events.put((done, fn(), None))
@@ -183,130 +279,348 @@ class Launcher:
             done, result, error = self.events.get_nowait()
             self.busy = False
             self.work_key = None
-            self.status.set(f'저장 폴더: {self.store.replays}')
+            self.status.set('')
             if error:
-                log_error(self.store.root,'launcher-task',error)
-                if str(error).startswith('GB01:'):
-                    game=self.game_path.get()
-                    if messagebox.askyesno('GB01 · 게임 버전 확인', str(error) +
-                            '\n\n에러리포트 ZIP을 저장할까요? 게임 버전과 로그가 포함되며 자동 전송되지 않습니다.'):
-                        self.work(lambda: create_report_zip(self.store.root, game, logs_only=True),
-                                  self.report_saved, key='diagnostics-zip')
-                else:
-                    messagebox.showerror('작업 실패', str(error))
+                self.show_error(error)
             else:
                 done(result)
-            if self.pending:
+            if self.pending and not self.busy:
                 fn, callback, key = self.pending.pop(0)
                 self.work(fn, callback, key=key)
         except queue.Empty:
             pass
         self.root.after(100, self.poll)
 
+    def show_error(self, error):
+        log_error(self.store.root, 'launcher-task', error)
+        self.status.set('작업을 끝내지 못했습니다.')
+        if messagebox.askyesno('작업 실패', f'{error}\n\nRTS Arena로 에러 리포트를 보낼까요? 보내기 전에 내용을 볼 수 있습니다.'):
+            self.open_report({'title': '작업 실패', 'message': str(error),
+                              'traceback': ''.join(traceback.format_exception(error))})
+
+    def collect(self):
+        inbox = self.store.root / 'CaptureInbox'
+        needs_collection = any(inbox.glob('*.partial.complete'))
+        if not needs_collection and not self.busy:
+            for capture in inbox.glob('*.partial'):
+                pid = capture.name.split('_', 1)[0]
+                if pid.isdecimal() and not process_alive(int(pid)):
+                    needs_collection = True
+                    break
+        if not self.busy and not self.pending and needs_collection:
+            game = self.game_path.get()
+
+            def run():
+                completed, errors = collect_completed(game, self.store)
+                return self.load_items(game), completed, errors
+
+            def done(result):
+                items, completed, errors = result
+                for error in errors:
+                    log_error(self.store.root, 'capture-validation', error)
+                self.render(items)
+                if errors:
+                    self.status.set('저장하지 못한 경기가 있습니다: ' + '; '.join(errors))
+                elif completed:
+                    self.status.set(f'경기 {len(completed)}개를 저장했습니다.')
+                self.uploader.wake.set()
+            self.work(run, done, key='collect', background=True)
+        self.root.after(2000, self.collect)
+
+    # ── Replay list ────────────────────────────────────────────
+
+    def load_items(self, game):
+        """Runs on a worker thread."""
+        items = []
+        for path, info, pinned in self.store.listing():
+            match = inspect_replay(path)
+            try:
+                self.uploader.verdict(path)
+            except OSError:
+                continue
+            if info['adapter_id'] != ADAPTER:
+                compat = '재생 불가'
+            elif self.is_x64:
+                compat = '32비트 게임 전용'
+            elif info.get('recording_mode') == 'multiplayer' and not info.get('multiplayer_supported'):
+                compat = '초기화 정보 없음'
+            else:
+                compat = '가능 (실험용)'
+            if info.get('recovery'):
+                compat += ' · 복구됨'
+            items.append({'path': path, 'native': False, 'pinned': pinned, 'compat': compat, 'map': Path(info['map_id']).stem,
+                          'when': datetime.fromisoformat(info['recorded_at']).astimezone().replace(tzinfo=None),
+                          'players': info.get('_player_names_display', '이름 정보 없음'), 'duration': replay_time(info),
+                          'multiplayer': info.get('recording_mode') == 'multiplayer', 'computer': match.excluded})
+        for path, info in native_replay.listing(game, self.store.config.get('native_folder')):
+            items.append({'path': path, 'native': True, 'pinned': False, 'compat': '공식 리플레이',
+                          'map': '멀티플레이 기록' if info['multiplayer'] else '공식 기록',
+                          'when': info['when'], 'players': '게임에서 확인', 'duration': '-',
+                          'multiplayer': info['multiplayer'], 'computer': False})
+        return sorted(items, key=lambda item: item['when'], reverse=True)
+
+    is_x64 = False
+
     def render(self, items):
-        chosen = self.tree.selection()
-        selected_path = self.rows.get(chosen[0], (None,))[0] if chosen else None
+        self.items = items
+        self.redraw()
+
+    def upload_state(self, item):
+        if item['native']:
+            return 'native', '아직 지원 안 함', ''
+        return self.uploader.status(item['path'])
+
+    def visible(self, item, state):
+        wanted, words = self.filter.get(), self.search.get().casefold().split()
+        text = f"{item['map']} {item['players']} {item['when']:%Y-%m-%d %H:%M}".casefold()
+        return (all(word in text for word in words) and
+                (wanted == FILTERS[0] or wanted == FILTERS[1] and item['multiplayer'] or
+                 wanted == FILTERS[2] and item['pinned'] or wanted == FILTERS[3] and state[0] == 'waiting' or
+                 wanted == FILTERS[4] and item['native']))
+
+    def redraw(self):
+        chosen = self.current()
         self.tree.delete(*self.tree.get_children())
         self.rows = {}
-        for p, m, pin in items:
-            time_text = replay_time(m)
-            compat='싱글 자동 재생 · 실험용' if m['adapter_id']==ADAPTER else '호환 어댑터 없음'
-            if m['adapter_id']==ADAPTER and m.get('recording_mode')=='multiplayer':
-                compat='멀티 자동 재생 · 실험용' if m.get('multiplayer_supported') else '멀티 기록 · 초기화 데이터 없음'
-            if m.get('recovery'): compat='종료 누락 복구 · 마지막 배치 제외 · '+compat
-            date_text=datetime.fromisoformat(m['recorded_at']).astimezone().strftime('%Y-%m-%d %H:%M:%S')
-            row = self.tree.insert('', 'end', values=(date_text, m['map_id'], m.get('_player_names_display','이름 정보 없음'), time_text, '★' if pin else '', compat))
-            self.rows[row] = (p, m, pin)
-            if p == selected_path:
+        for item in self.items:
+            state = self.upload_state(item)
+            if not self.visible(item, state):
+                continue
+            row = self.tree.insert('', 'end', tags=('blocked',) if item['compat'].startswith('32비트') else (), values=(
+                item['when'].strftime('%Y-%m-%d %H:%M'), item['map'], item['players'], item['duration'],
+                '★' if item['pinned'] else '', state[1], item['compat']))
+            self.rows[row] = item
+            if chosen and item['path'] == chosen['path']:
                 self.tree.selection_set(row)
-        self.status.set(f'{len(items)}개 · {self.store.replays}')
+        total, shown = len(self.items), len(self.rows)
+        self.count.configure(text=f'전체 {total}개' + (f' · {shown}개 표시' if shown != total else ''))
+        if self.rows:
+            self.empty.place_forget()
+        else:
+            self.empty.configure(text='조건에 맞는 리플레이가 없습니다.' if self.items else
+                                 '아직 리플레이가 없습니다.\n왼쪽의 게임 실행으로 시작해 멀티플레이 경기를 하면 여기에 나타납니다.')
+            self.empty.place(relx=.5, rely=.5, anchor='center')
+        self.update_actions()
+
+    def current(self):
+        chosen = self.tree.selection()
+        return self.rows.get(chosen[0]) if chosen else None
+
+    def update_actions(self):
+        item = self.current()
+        state = self.upload_state(item) if item else ('', '', '')
+        allowed = {'play': bool(item) and not item['compat'].startswith(('32비트', '재생 불가', '초기화')),
+                   'build': bool(item) and not item['native'], 'pin': bool(item) and not item['native'],
+                   'send': state[0] in ('waiting', 'old', 'off'), 'link': bool(state[2])}
+        for key, (button, index) in self.actions.items():
+            value = 'normal' if allowed[key] else 'disabled'
+            button.configure(state=value)
+            self.menu.entryconfigure(index, state=value)
+        title = '영구저장 해제' if item and item['pinned'] else '영구저장'
+        self.actions['pin'][0].configure(text=title)
+        self.menu.entryconfigure(self.actions['pin'][1], label=title)
+
+    def context_menu(self, event):
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        self.tree.selection_set(row)
+        self.tree.focus(row)
+        self.update_actions()
+        try:
+            self.menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.menu.grab_release()
 
     def refresh(self):
-        self.work(self.store.listing, self.render, key='refresh')
-
-    def selected(self):
-        chosen = self.tree.selection()
-        if not chosen:
-            messagebox.showinfo('리플레이 선택', '리플레이를 선택하세요.')
-            return None
-        return self.rows.get(chosen[0])
+        game = self.game_path.get()
+        self.work(lambda: self.load_items(game), self.render, key='refresh')
 
     def play(self):
-        item = self.selected()
-        if item:
-            p,m,_=item
-            game=self.game_path.get()
-            def run():
-                return launch_engine(game,self.store,mode='steam-play',replay=p)
-            def done(pid):
-                self.status.set(f"자동 경기 로딩 · PID {pid} · {m['map_id']} · 메뉴/지도 선택 없이 시작합니다.")
-            self.work(run,done,key='launch')
+        item = self.current()
+        if not item or str(self.actions['play'][0]['state']) == 'disabled':
+            return
+        path, game = item['path'], self.game_path.get()
+        if item['native']:
+            self.work(lambda: native_replay.play(path),
+                      lambda _: self.status.set('Steam에 리플레이 재생을 요청했습니다.'), key='launch')
+        else:
+            self.work(lambda: launch_engine(game, self.store, mode='steam-play', replay=path),
+                      lambda pid: self.status.set(f'리플레이를 불러오는 중입니다. (PID {pid})'), key='launch')
 
     def toggle_pin(self):
-        item = self.selected()
-        if item:
-            p, _, pin = item
+        item = self.current()
+        if item and not item['native']:
+            game = self.game_path.get()
+
             def run():
-                self.store.pin(p.name, not pin)
-                return self.store.listing()
+                self.store.pin(item['path'].name, not item['pinned'])
+                return self.load_items(game)
             self.work(run, self.render)
+
+    def show_build_order(self):
+        item = self.current()
+        if item and not item['native']:
+            path = item['path']
+            self.work(lambda: load_build_order(path),
+                      lambda report: self.build_order_window(path, report), key='build-order:' + str(path))
+
+    def build_order_window(self, path, report):
+        from build_order_view import show_window
+        return show_window(self.root, path, report, Path(self.game_path.get()))
 
     def open_folder(self):
-        os.startfile(self.store.replays)
+        item = self.current()
+        os.startfile(item['path'].parent if item else self.store.replays)
 
-    def open_errors(self):
-        def done(folder):
-            os.startfile(folder)
-            self.status.set(f'제보용 로그 폴더: {folder}')
-        game=self.game_path.get()
-        self.work(lambda:create_report(self.store.root,game),done,key='diagnostics')
+    # ── Game ───────────────────────────────────────────────────
 
-    def export_report_zip(self):
-        chosen=self.tree.selection()
-        item=self.rows.get(chosen[0]) if chosen else None
-        replay=item[0] if item else None
-        game=self.game_path.get()
-        self.work(lambda:create_report_zip(self.store.root,game,replay),self.report_saved,key='diagnostics-zip')
+    def check_game(self):
+        game = self.game_path.get()
 
-    def report_saved(self, path):
-        self.status.set(f'에러리포트 ZIP 생성 완료: {path}')
-        os.startfile(path.parent)
-        messagebox.showinfo('에러리포트 ZIP 생성 완료',f'{path.name}\n\n열린 폴더의 이 ZIP 파일을 제보해 주세요.')
+        def done(identity):
+            self.is_x64 = identity.get('machine') == X64_MACHINE
+            if 'sha256' not in identity:
+                text = '게임 파일을 찾지 못했습니다. 찾아보기로 위치를 골라 주세요.'
+            elif self.is_x64:
+                text = '64비트 게임입니다. 경기는 게임의 공식 리플레이로 기록합니다.'
+            else:
+                text = '32비트 게임입니다. 경기는 런처의 기록 엔진으로 기록합니다.'
+            self.game_state.configure(text=text)
+            self.refresh()
+        self.work(lambda: game_identity(game), done, key='check-game')
 
-    def import_replay(self):
-        path = filedialog.askopenfilename(filetypes=[('KUF 리플레이', '*.kufreplay')])
-        if path:
-            def run():
-                self.store.import_file(path)
-                return self.store.listing()
-            self.work(run, self.render)
+    def start_game(self):
+        game, record = Path(self.game_path.get()), self.native_on.get()
 
-    def migrate(self):
-        path = filedialog.askdirectory(title='이전 리플레이 폴더 선택 (원본 유지, 복사만 수행)')
-        if path:
-            def run():
-                self.store.migrate(path)
-                return self.store.listing()
-            self.work(run, self.render)
+        def run():
+            identity = game_identity(game)
+            if identity.get('machine') != X64_MACHINE:
+                pid = launch_engine(game, self.store, mode='steam-record')
+                return f'게임과 기록 엔진을 연결했습니다. (PID {pid})'
+            archive_engine_log(self.store.root)
+            record_game_identity(self.store.root, identity)
+            if record:
+                native_replay.set_enabled(game, True, self.store.root / 'Backup')
+            launch_steam_game()
+            return 'Steam에 게임 실행을 요청했습니다.' + ('' if record else ' 공식 리플레이 기록 설정은 바꾸지 않았습니다.')
+        self.work(run, self.status.set, key='launch')
 
-    def save_settings(self):
-        keep = self.keep.get()
-        def done(_):
-            messagebox.showinfo('저장 완료', '보관 개수를 저장했습니다. 정리는 다음 기록/가져오기 때 적용됩니다.')
-        self.work(lambda:self.store.set_keep(keep), done, key='settings')
+    def toggle_native(self):
+        self.store.config['native_record'] = self.native_on.get()
+        self.work(self.store.save, lambda _: self.status.set('다음 게임 실행부터 적용됩니다.'))
 
     def pick_game(self):
         path = filedialog.askopenfilename(filetypes=[('게임 실행 파일', '*.exe')])
         if path:
             self.game_path.set(path)
-            def save():
-                self.store.config['game_path'] = path
-                self.store.save()
-            self.work(save, lambda _:None, key='game-path')
+            self.store.config['game_path'] = path
+            self.work(self.store.save, lambda _: self.check_game(), key='game-path')
 
-    def start_game(self):
-        path=Path(self.game_path.get())
-        self.work(lambda:launch_engine(path,self.store,mode='steam-record'), lambda pid:self.status.set(f'Steam 기록 엔진 연결 완료 · PID {pid} · 싱글·멀티 경기 종료 시 자동 저장'), key='launch')
+    # ── RTS Arena ──────────────────────────────────────────────
+
+    def watch_uploads(self):
+        if self.uploader.revision != self.upload_revision:
+            self.upload_revision = self.uploader.revision
+            self.redraw()
+            self.show_upload_status()
+        self.root.after(1000, self.watch_uploads)
+
+    def show_upload_status(self):
+        parts = [f'지금까지 {self.uploader.counts()}개를 보냈습니다.']
+        if self.uploader.blocked or self.uploader.message:
+            parts.append(self.uploader.blocked or self.uploader.message)
+        self.upload_status.configure(text=' '.join(parts))
+
+    def toggle_upload(self):
+        self.store.config['arena_upload'] = self.upload_on.get()
+
+        def done(_):
+            self.redraw()
+            self.uploader.wake.set()
+        self.work(self.store.save, done)
+
+    def upload_now(self):
+        self.uploader.blocked = ''
+        self.uploader.wake.set()
+        self.status.set('보낼 경기를 확인합니다.' if self.uploader.enabled else '자동 전송이 꺼져 있습니다.')
+
+    def send_selected(self):
+        item = self.current()
+        if not item or item['native']:
+            return
+        name = item['path'].name
+
+        def done(results):
+            self.show_upload_status()
+            self.redraw()
+            if not results:
+                self.status.set(self.uploader.blocked or self.uploader.message or '보낼 수 없는 경기입니다.')
+            else:
+                self.status.set(results[0][1]['message'] or 'RTS Arena로 보냈습니다.')
+        self.work(lambda: self.uploader.run_once({name}), done, key='upload:' + name)
+
+    def open_match(self):
+        item = self.current()
+        link = self.upload_state(item)[2] if item else ''
+        if link:
+            webbrowser.open(link)
+
+    def open_site(self):
+        try:
+            webbrowser.open(arena.site_url(self.store.config.get('arena_site')))
+        except ValueError as error:
+            messagebox.showerror('RTS Arena', str(error))
+
+    def open_report(self, error=None):
+        if self.report_window is not None and self.report_window.winfo_exists():
+            self.report_window.lift()
+            self.report_window.focus_set()
+            return
+        self.report_window = ReportWindow(self, error).window
+
+    def open_errors(self):
+        game = self.game_path.get()
+        self.work(lambda: create_report(self.store.root, game), os.startfile, key='diagnostics')
+
+    def export_report_zip(self):
+        item, game = self.current(), self.game_path.get()
+        replay = item['path'] if item and not item['native'] else None
+
+        def done(path):
+            self.status.set(f'저장했습니다: {path}')
+            os.startfile(path.parent)
+        self.work(lambda: create_report_zip(self.store.root, game, replay, logs_only=replay is None), done,
+                  key='diagnostics-zip')
+
+    # ── Settings ───────────────────────────────────────────────
+
+    def import_replay(self):
+        path = filedialog.askopenfilename(filetypes=[('KUF 리플레이', '*.kufreplay')])
+        if path:
+            self.import_with(lambda: self.store.import_file(path))
+
+    def migrate(self):
+        path = filedialog.askdirectory(title='이전 리플레이 폴더 선택 (원본은 그대로 둡니다)')
+        if path:
+            self.import_with(lambda: self.store.migrate(path))
+
+    def import_with(self, action):
+        game = self.game_path.get()
+
+        def run():
+            action()
+            return self.load_items(game)
+
+        def done(items):
+            self.render(items)
+            self.status.set('가져왔습니다.')
+        self.work(run, done)
+
+    def save_settings(self):
+        keep = self.keep.get()
+        self.work(lambda: self.store.set_keep(keep),
+                  lambda _: self.status.set('저장했습니다. 다음 경기를 기록할 때부터 적용됩니다.'), key='settings')
 
     def update(self):
         def run():
@@ -314,17 +628,126 @@ class Launcher:
                 return download_latest(self.store.root)
             except HTTPError as e:
                 if e.code == 404:
-                    raise ValueError('공개된 정식 릴리스가 아직 없습니다. 릴리스 게시 후 이 버튼으로 새 런처를 받을 수 있습니다.') from e
+                    raise ValueError('아직 공개된 런처 릴리스가 없습니다.') from e
                 raise
+
         def done(path):
             if path is None:
-                messagebox.showinfo('업데이트', '현재 런처가 최신 버전입니다.')
+                messagebox.showinfo('업데이트', '최신 버전을 쓰고 있습니다.')
             else:
-                messagebox.showinfo('다운로드 완료', f'SHA256 검사 완료. 새 런처 위치:\n{path}\n\n현재 런처를 닫고 새 파일을 실행하세요. 저장 폴더는 유지됩니다.')
+                messagebox.showinfo('다운로드 완료', f'새 런처를 받았습니다.\n{path}\n\n지금 런처를 닫고 새 파일을 실행해 주세요. 리플레이는 그대로 유지됩니다.')
                 os.startfile(path.parent)
         self.work(run, done)
 
-if __name__ == '__main__':
+
+class ReportWindow:
+    """Write, preview and send one error report."""
+
+    def __init__(self, launcher, error=None):
+        self.launcher, self.error = launcher, error
+        px = launcher.px
+        self.item = launcher.current()
+        window = self.window = tk.Toplevel(launcher.root, bg=theme.BG)
+        window.title('에러 리포트 보내기')
+        window.geometry(f'{px(720)}x{px(660)}')
+        window.minsize(px(560), px(520))
+        window.transient(launcher.root)
+        theme.dark_title_bar(window)
+        body = ttk.Frame(window, padding=px(22))
+        body.pack(fill='both', expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(5, weight=1)
+        ttk.Label(body, text='어떤 문제였나요?').grid(row=0, column=0, sticky='w')
+        self.kind = tk.StringVar(value=next(iter(arena.KINDS.values())))
+        ttk.Combobox(body, textvariable=self.kind, values=list(arena.KINDS.values()), state='readonly').grid(
+            row=1, column=0, sticky='ew', pady=(px(6), px(12)))
+        ttk.Label(body, text='언제, 무엇을 하다가 생겼는지 적어 주세요').grid(row=2, column=0, sticky='w')
+        self.text = self.box(body, 5)
+        self.text.grid(row=3, column=0, sticky='ew', pady=(px(6), px(12)))
+        self.attach = tk.BooleanVar(value=False)
+        self.replay = self.item['path'] if self.item and not self.item['native'] and not self.item['computer'] else None
+        label = f'선택한 리플레이 첨부 ({self.replay.name})' if self.replay else '리플레이 첨부 (목록에서 멀티플레이 경기를 고르면 켤 수 있습니다)'
+        row = ttk.Frame(body, style='Panel.TFrame', padding=(px(12), px(9)))
+        row.grid(row=4, column=0, sticky='ew', pady=(0, px(12)))
+        ttk.Checkbutton(row, text=label, variable=self.attach, style='Panel.TCheckbutton',
+                        state='normal' if self.replay else 'disabled').pack(anchor='w')
+        self.preview = self.box(body, 8)
+        self.preview.grid(row=5, column=0, sticky='nsew')
+        self.show('보낼 내용: 런처·게임 버전, Windows 버전, 최근 로그, 기록 파일 목록\n'
+                  'Windows 사용자 이름은 가리고 보냅니다. 로그에는 플레이어 이름이 있을 수 있습니다.\n\n'
+                  '‘내용 미리 보기’를 누르면 여기에 전부 나타납니다.')
+        actions = ttk.Frame(body)
+        actions.grid(row=6, column=0, sticky='ew', pady=(px(14), 0))
+        self.send_button = ttk.Button(actions, text='보내기', style='Accent.TButton', command=self.send)
+        self.send_button.pack(side='right')
+        ttk.Button(actions, text='닫기', command=window.destroy).pack(side='right', padx=px(8))
+        ttk.Button(actions, text='내용 미리 보기', command=self.show_preview).pack(side='left')
+        window.bind('<Escape>', lambda _: window.destroy())
+        self.text.focus_set()
+
+    def box(self, parent, height):
+        box = ScrolledText(parent, height=height, wrap='word', bg=theme.FIELD, fg=theme.TEXT, relief='flat',
+                           insertbackground=theme.TEXT, selectbackground=theme.SELECT, font=(theme.FONT, 10),
+                           padx=self.launcher.px(10), pady=self.launcher.px(8), highlightthickness=1,
+                           highlightbackground=theme.LINE, highlightcolor=theme.GOLD)
+        box.vbar.configure(bg=theme.LINE, troughcolor=theme.FIELD, activebackground=theme.HOVER, relief='flat',
+                           borderwidth=0, highlightthickness=0)
+        return box
+
+    def show(self, text):
+        self.preview.configure(state='normal')
+        self.preview.delete('1.0', 'end')
+        self.preview.insert('1.0', text)
+        self.preview.configure(state='disabled')
+
+    def builder(self):
+        launcher = self.launcher
+        kind = next(key for key, title in arena.KINDS.items() if title == self.kind.get())
+        options = dict(game=launcher.game_path.get(), kind=kind, description=self.text.get('1.0', 'end'),
+                       error=self.error, replay=self.replay if self.attach.get() else None)
+        return lambda: arena.build_report(launcher.store.root, **options)
+
+    def show_preview(self):
+        build = self.builder()
+
+        def done(text):
+            if self.window.winfo_exists():
+                self.show(text)
+        self.launcher.work(lambda: arena.preview_text(build()), done, key='report-preview')
+
+    def send(self):
+        build, launcher = self.builder(), self.launcher
+        self.send_button.configure(state='disabled', text='보내는 중')
+
+        def run():
+            report = build()
+            try:
+                return arena.send_report(report, launcher.store.config.get('arena_site')), None, None
+            except (arena.ArenaError, ValueError) as error:
+                log_error(launcher.store.root, 'arena-report', error)
+                return None, error, arena.save_report(report, launcher.store.root)
+
+        def done(result):
+            sent, error, saved = result
+            launcher.status.set(f"에러 리포트를 보냈습니다. 번호 {sent['id']}" if sent else '에러 리포트를 보내지 못했습니다.')
+            if not self.window.winfo_exists():
+                return
+            if sent:
+                self.show(f"보냈습니다. 고맙습니다.\n\n리포트 번호: {sent['id']}" +
+                          (f"\n확인 링크(3일 동안 열림): {sent['share']}" if sent['share'] else ''))
+                self.send_button.configure(text='보냈습니다')
+            else:
+                self.show(f'{error}\n\n리포트를 파일로 저장했습니다:\n{saved}')
+                self.send_button.configure(state='normal', text='다시 보내기')
+        launcher.work(run, done, key='report-send')
+
+
+def main():
+    theme.enable_dpi_awareness()
     root = tk.Tk()
     Launcher(root)
     root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

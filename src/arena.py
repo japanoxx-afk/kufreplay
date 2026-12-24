@@ -411,7 +411,7 @@ class ReplayUploader:
                     log_error(self.store.root, 'arena-upload', f"{path.name}: {result['message']}")
                     self._changed(result['message'])
                     break
-                self._changed(f"{path.name}: {result['message'] or '전송했습니다.'}")
+                self._changed(f"마지막 전송 결과: {result['message'] or '받았습니다.'}")
         return results
 
     def start(self):

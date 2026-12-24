@@ -10,8 +10,8 @@ import updater
 
 class UpdaterTests(unittest.TestCase):
     def release(self, checksum):
-        prefix = 'https://github.com/japanoxx-afk/kufreplay/releases/download/v0.3.0/'
-        return json.dumps({'tag_name':'v0.3.0', 'assets':[
+        prefix = 'https://github.com/japanoxx-afk/kufreplay/releases/download/v9.0.0/'
+        return json.dumps({'tag_name':'v9.0.0', 'assets':[
             {'name':updater.ASSET, 'browser_download_url':prefix + updater.ASSET},
             {'name':updater.ASSET + '.sha256', 'browser_download_url':prefix + updater.ASSET + '.sha256'}]}).encode()
 
