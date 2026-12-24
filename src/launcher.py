@@ -113,7 +113,12 @@ class Launcher:
         ttk.Label(side, text='킹덤언더파이어', style='Brand.TLabel').pack(anchor='w', padx=px(8))
         ttk.Label(side, text='리플레이 런처', style='SideMuted.TLabel').pack(anchor='w', padx=px(8), pady=(px(2), px(20)))
         self.game_button = ttk.Button(side, text='게임 실행', style='Play.TButton', command=self.start_game)
-        self.game_button.pack(fill='x', pady=(0, px(22)))
+        self.game_button.pack(fill='x')
+        self.native_on = tk.BooleanVar(value=self.store.config.get('native_record', True))
+        self.native_switch = ttk.Checkbutton(side, text='리플레이 기록', variable=self.native_on,
+                                             style='Side.TCheckbutton', command=self.toggle_record)
+        self.native_switch.pack(anchor='w', padx=px(8), pady=(px(10), px(18)))
+        self.native_switch.state(['disabled'])  # Until the game is known to be the 64-bit one.
         for name, title in (('replays', '리플레이'), ('arena', 'RTS Arena'), ('settings', '설정'), ('help', '도움말')):
             button = ttk.Button(side, text=title, style='Nav.TButton', command=lambda n=name: self.show_page(n))
             button.pack(fill='x', pady=px(1))
@@ -231,18 +236,14 @@ class Launcher:
         ttk.Button(body, text='찾아보기', command=self.pick_game).grid(row=0, column=1, padx=(px(8), 0))
         self.game_state = ttk.Label(body, style='PanelMuted.TLabel', text='게임 버전을 확인하는 중입니다.')
         self.game_state.grid(row=1, column=0, columnspan=2, sticky='w', pady=(px(8), 0))
-        self.native_on = tk.BooleanVar(value=self.store.config.get('native_record', True))
-        ttk.Checkbutton(body, text='64비트 게임을 실행할 때 게임의 공식 리플레이 기록 켜기 (res\\kufmain.ini의 replay 값 변경)',
-                        variable=self.native_on, style='Panel.TCheckbutton', command=self.toggle_native).grid(
-            row=2, column=0, columnspan=2, sticky='w', pady=(px(12), 0))
         self.skip_on = tk.BooleanVar(value=self.store.config.get('native_skip', True))
         ttk.Checkbutton(body, text='컴퓨터가 있는 새 경기는 게임의 리플레이 목록에서 빼기 (최근 20개는 Skipped 폴더에 보관)',
-                        variable=self.skip_on, style='Panel.TCheckbutton', command=self.toggle_native).grid(
-            row=3, column=0, columnspan=2, sticky='w', pady=(px(6), 0))
+                        variable=self.skip_on, style='Panel.TCheckbutton', command=self.toggle_skip).grid(
+            row=2, column=0, columnspan=2, sticky='w', pady=(px(12), 0))
         self.toolbar_on = tk.BooleanVar(value=self.store.config.get('hide_toolbar', True))
         ttk.Checkbutton(body, text='공식 리플레이를 재생할 때 시간·진행 표시 숨기기 (게임에서 H 키로 다시 표시)',
                         variable=self.toolbar_on, style='Panel.TCheckbutton', command=self.toggle_toolbar).grid(
-            row=4, column=0, columnspan=2, sticky='w', pady=(px(6), 0))
+            row=3, column=0, columnspan=2, sticky='w', pady=(px(6), 0))
         body = self.panel(page, 2, '보관', '최근 경기만 남기고 오래된 .kufreplay 파일은 자동으로 지웁니다. '
                                         '영구저장한 경기와 게임의 공식 리플레이는 지우지 않습니다.')
         ttk.Label(body, text='최근 경기 보관 개수', style='Panel.TLabel').pack(side='left')
@@ -552,9 +553,22 @@ class Launcher:
     # ── Game ───────────────────────────────────────────────────
 
     def check_game(self):
-        game = self.game_path.get()
+        game, record = self.game_path.get(), self.store.config.get('native_record', True)
 
-        def done(identity):
+        def run():
+            identity, problem = game_identity(game), None
+            recording = False
+            if identity.get('machine') == X64_MACHINE:
+                try:
+                    if record:
+                        native_replay.set_enabled(game, True, self.store.root / 'Backup')
+                except (OSError, ValueError) as error:
+                    problem = f'리플레이 기록을 켜지 못했습니다. {error}'
+                recording = native_replay.enabled(game)
+            return identity, recording, problem
+
+        def done(result):
+            identity, recording, problem = result
             self.is_x64 = identity.get('machine') == X64_MACHINE
             if 'sha256' not in identity:
                 text = '게임 파일을 찾지 못했습니다. 찾아보기로 위치를 골라 주세요.'
@@ -562,12 +576,42 @@ class Launcher:
                 text = '64비트 게임입니다. 경기는 게임의 공식 리플레이로 기록합니다.'
             else:
                 text = '32비트 게임입니다. 경기는 런처의 기록 엔진으로 기록합니다.'
-            self.game_state.configure(text=text)
+            self.game_state.configure(text=problem or text)
+            self.show_recording(recording)
             self.refresh()
-        self.work(lambda: game_identity(game), done, key='check-game')
+        self.work(run, done, key='check-game')
+
+    def show_recording(self, recording):
+        """Show what the game's own settings file says, not what was asked for."""
+        if self.is_x64:
+            self.native_on.set(recording)
+            self.native_switch.configure(text='리플레이 기록 켜짐' if recording else '리플레이 기록 꺼짐')
+        else:  # The launcher's engine always records the 32-bit game.
+            self.native_switch.configure(text='리플레이 기록')
+        self.native_switch.state(['!disabled' if self.is_x64 else 'disabled'])
+
+    def toggle_record(self):
+        game, wanted = self.game_path.get(), self.native_on.get()
+
+        def run():
+            problem = None
+            try:
+                native_replay.set_enabled(game, wanted, self.store.root / 'Backup')
+                self.store.config['native_record'] = wanted
+                self.store.save()
+            except (OSError, ValueError) as error:
+                problem = f'리플레이 기록 설정을 바꾸지 못했습니다. {error}'
+            return native_replay.enabled(game), problem
+
+        def done(result):
+            recording, problem = result
+            self.show_recording(recording)
+            self.status.set(problem or (f"리플레이 기록을 {'켰' if recording else '껐'}습니다. "
+                                        '게임이 켜져 있으면 다음 실행부터 적용됩니다.'))
+        self.work(run, done, key='record')
 
     def start_game(self):
-        game, record = Path(self.game_path.get()), self.native_on.get()
+        game, record = Path(self.game_path.get()), self.store.config.get('native_record', True)
 
         def run():
             identity = game_identity(game)
@@ -579,11 +623,10 @@ class Launcher:
             if record:
                 native_replay.set_enabled(game, True, self.store.root / 'Backup')
             launch_steam_game()
-            return 'Steam에 게임 실행을 요청했습니다.' + ('' if record else ' 공식 리플레이 기록 설정은 바꾸지 않았습니다.')
+            return 'Steam에 게임 실행을 요청했습니다.' + ('' if record else ' 리플레이 기록은 꺼져 있습니다.')
         self.work(run, self.status.set, key='launch')
 
-    def toggle_native(self):
-        self.store.config['native_record'] = self.native_on.get()
+    def toggle_skip(self):
         self.store.config['native_skip'] = self.skip_on.get()
         self.work(self.store.save, lambda _: self.status.set('설정을 저장했습니다.'))
 

@@ -91,13 +91,14 @@ def apply(root):
                   foreground=[('readonly', TEXT)], background=[('active', HOVER)])
     root.check_images = [check_image(root, px(17), on) for on in (False, True)]  # Tk needs a live reference.
     style.element_create('Check.indicator', 'image', root.check_images[0], ('selected', root.check_images[1]))
-    style.layout('Panel.TCheckbutton', [('Checkbutton.padding', {'sticky': 'nswe', 'children': [
-        ('Check.indicator', {'side': 'left', 'sticky': ''}),
-        ('Checkbutton.focus', {'side': 'left', 'sticky': 'w', 'children': [('Checkbutton.label', {'sticky': 'nswe'})]})]})])
-    style.configure('Panel.TCheckbutton', background=PANEL, foreground=TEXT, padding=(0, px(2)))
-    style.configure('Panel.TCheckbutton', focuscolor=PANEL)
-    style.map('Panel.TCheckbutton', background=[('active', PANEL)], foreground=[('disabled', MUTED)],
-              focuscolor=[('focus', GOLD)])
+    for name, color in (('Panel.TCheckbutton', PANEL), ('Side.TCheckbutton', SIDEBAR)):
+        style.layout(name, [('Checkbutton.padding', {'sticky': 'nswe', 'children': [
+            ('Check.indicator', {'side': 'left', 'sticky': ''}),
+            ('Checkbutton.focus', {'side': 'left', 'sticky': 'w', 'children': [
+                ('Checkbutton.label', {'sticky': 'nswe'})]})]})])
+        style.configure(name, background=color, foreground=TEXT, padding=(0, px(2)), focuscolor=color)
+        style.map(name, background=[('active', color)], foreground=[('disabled', MUTED)],
+                  focuscolor=[('focus', GOLD)])
     style.configure('Treeview', background=PANEL, fieldbackground=PANEL, foreground=TEXT, rowheight=px(34),
                     borderwidth=0, relief='flat', bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL)
     style.map('Treeview', background=[('selected', SELECT)], foreground=[('selected', '#fff4d8')])
