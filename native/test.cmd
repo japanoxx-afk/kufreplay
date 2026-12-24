@@ -1,6 +1,10 @@
 @echo off
 setlocal
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat" >nul
+set "vswhere=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+set "vsRoot="
+for /f "usebackq delims=" %%i in (`"%vswhere%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "vsRoot=%%i"
+if not defined vsRoot echo Visual Studio C++ build tools not found& exit /b 1
+call "%vsRoot%\VC\Auxiliary\Build\vcvars32.bat" >nul
 if errorlevel 1 exit /b 1
 cd /d "%~dp0.."
 if not exist build\native mkdir build\native
