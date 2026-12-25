@@ -53,21 +53,24 @@ class ObserverViewTests(unittest.TestCase):
         make = lambda extra: (lambda data: data[:-32] + check(3, 20, 0, 0, 0) + check(5, 20, 981126850, 12 + extra,
                               982169352 + extra) + struct.pack('<8I', 6, 24, 30, 7, 20 + extra, 90 + extra, 1, 1))
         self.path.write_bytes(make(0)(match(slots, names, 0)))
-        line = ('2026-12-25 17:20:49 Playback stopped: after batch 1 expected tick=20 seed=981126850 rng=12 '
-                'checksum=982169352 actual tick=20 seed={} rng=15 checksum={}')
+        line = ('2026-12-25 17:20:49 Playback stopped: after batch 1 expected tick=20 seed=981126850 rng=15 '
+                'checksum=982169355 actual tick=20 seed={} rng=18 checksum={}')
         self.assertFalse(observer_view.learn(self.path, self.root, 'Playback started: 1 batches'))
-        self.assertFalse(observer_view.learn(self.path, self.root, line.format(1, 982169355)))
+        self.assertFalse(observer_view.learn(self.path, self.root, line.format(1, 982169358)))
         self.assertFalse(observer_view.learn(self.path, self.root, line.format(981126850, 982169399)))
         self.assertIsNone(observer_view.known_shift(self.path, self.root))
-        self.assertTrue(observer_view.learn(self.path, self.root, line.format(981126850, 982169355)))
-        self.assertEqual(observer_view.known_shift(self.path, self.root), 3)
         self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(),
                          make(3)(match([*slots, (3, 3000)], names, 2)))
+        self.assertTrue(observer_view.learn(self.path, self.root, line.format(981126850, 982169358)))
+        self.assertEqual(observer_view.known_shift(self.path, self.root), 6)
+        self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(),
+                         make(6)(match([*slots, (3, 3000)], names, 2)))
 
     def test_added_spectator_sends_the_turn_messages_that_the_game_waits_for(self):
         message = lambda sender, *body: struct.pack('<4I', 4, 12 + len(body[0]), 30, sender) + struct.pack(
             '<I', len(body[0])) + body[0]
         turn = lambda sender: message(sender, struct.pack('<H', 98)) + message(sender, struct.pack('<2H2I', 1004, sender, 7, 20))
+        kept = lambda sender: message(sender, struct.pack('<H', 98))
         batch = lambda *parts: b''.join(parts) + struct.pack('<6I', 5, 16, 30, 0, 0, 0)
         train = message(1, struct.pack('<2HI', 400, 1, 0))
         end = lambda commands: struct.pack('<8I', 6, 24, 60, 7, 0, 90, 2, commands)
@@ -75,8 +78,8 @@ class ObserverViewTests(unittest.TestCase):
         slots = [(3, 1000), (3, 2000)]
         self.path.write_bytes(head(slots, 0) + batch(turn(0), train, turn(1)) + batch(turn(1)) + end(8))
         self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(),
-                         head([*slots, (3, 3000)], 2) + batch(turn(0), train, turn(1), turn(2)) +
-                         batch(turn(1), turn(2)) + end(12))
+                         head([*slots, (3, 3000)], 2) + batch(kept(0), train, kept(1), kept(2)) +
+                         batch(kept(1), kept(2)) + end(7))
 
     def test_other_matches_are_left_alone(self):
         for data in (match([(1, 1000), (2, 2000)], ['가'], 0, network=0),

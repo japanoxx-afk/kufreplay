@@ -5,14 +5,18 @@ recordings of different people in one match differ only in that slot, a host
 flag and the start time (and the final state if one of them stayed longer), so
 a copy can be shown from any participant's place. The original is never changed.
 
-A match without a spectator gets one in the next free slot. The game waits for
-every participant's turn message in every batch, so the added spectator repeats
-the ones of a player, as real spectators do. Setting up the map
-then makes a few more random calls. The game reseeds afterwards, so the match
-itself stays the same, but the call count, and the checksum that includes it,
-stay higher by a constant. That constant is read from the game's log after its
-first check fails, and only accepted if the seed is equal and nothing else in
-the checksum changed. The game still compares every later seed and checksum.
+A match without a spectator gets one in the next free slot:
+- The game waits for every participant's turn message in every batch, so the
+  added spectator repeats the ones of a player, as real spectators do.
+- Setting up the map makes a few more random calls. The game reseeds afterwards,
+  so the match itself stays the same, but the call count, and the checksum that
+  includes it, stay higher by a constant. It is usually 3. If the first check
+  fails, the constant is read from the game's log, and only accepted if the seed
+  is equal and nothing else in the checksum changed.
+- The state hashes that participants sent each other no longer match because of
+  that count, and the game would wait forever. They are left out. The recorder's
+  own checks stay in the file, so the game still compares every later seed and
+  checksum with the original match.
 """
 import json
 import os
@@ -28,9 +32,11 @@ from replay_store import atomic_json
 COUNT, VIEW, HOST = 30, 800, 824     # Offsets inside the start record
 START_COMMAND, START_COMMAND_SIZE = 1007, 108
 RACES = 20                           # Of 11 slots, inside the start command record
-TURN, HASH, STATE, LOADED = 98, 1004, 1009, 1005  # Messages that every participant sends
+TURN, LOADED = 98, 1005            # Messages that the game waits for from every participant
+PEER_CHECKS = (1004, 1009)           # State hashes and details that participants compare
 CHECKS = (3, 5, 6)                   # Records: [u32 tick, u32 seed, u32 random calls, u32 checksum]
 MAX_SHIFT = 4096
+USUAL_SHIFT = 3
 KEEP = 5
 _STATE = r'tick=(\d+) seed=(\d+) rng=(\d+) checksum=(\d+)'
 _STOPPED = re.compile(r'Playback stopped: .*?expected ' + _STATE + ' actual ' + _STATE)
@@ -95,18 +101,21 @@ def _shift_checks(data, shift):
 
 
 def _with_turns(data, slot):
-    """Give slot the turn messages that some other participant sent in each batch."""
-    result, offset, added, batch = bytearray(data[:HEADER]), HEADER, 0, {}
+    """Give slot the turn messages that another participant sent, and drop the peer checks."""
+    result, offset, change, batch = bytearray(data[:HEADER]), HEADER, 0, {}
     while offset + 8 <= len(data):
         kind, size = struct.unpack_from('<2I', data, offset)
         body = data[offset + 8:offset + 8 + size]
         if len(body) != size:
             raise ValueError('리플레이 명령 기록이 손상되었습니다.')
-        if kind == 4:
-            if size >= 14:
-                sender, op = struct.unpack_from('<I', body, 4)[0], struct.unpack_from('<H', body, 12)[0]
-                if op in (TURN, HASH, STATE, LOADED):
-                    batch.setdefault(sender, []).append((op, body))
+        offset += 8 + size
+        if kind == 4 and size >= 14:
+            sender, op = struct.unpack_from('<I', body, 4)[0], struct.unpack_from('<H', body, 12)[0]
+            if op in PEER_CHECKS:
+                change -= 1
+                continue
+            if op in (TURN, LOADED):
+                batch.setdefault(sender, []).append((op, body))
         elif kind == 5:
             messages = next((sent for sent in batch.values() if any(op == TURN for op, _ in sent)), [])
             for op, message in messages:
@@ -115,13 +124,12 @@ def _with_turns(data, slot):
                 if op != TURN:
                     struct.pack_into('<H', copy, 14, slot)
                 result += struct.pack('<2I', 4, len(copy)) + copy
-                added += 1
+                change += 1
             batch = {}
         elif kind == 6 and size >= 24:
             body = bytearray(body)
-            struct.pack_into('<I', body, 20, struct.unpack_from('<I', body, 20)[0] + added)
+            struct.pack_into('<I', body, 20, struct.unpack_from('<I', body, 20)[0] + change)
         result += struct.pack('<2I', kind, size) + body
-        offset += 8 + size
     return result
 
 
@@ -168,14 +176,15 @@ def _key(path):
 
 
 def learn(path, root, log):
-    """Read the shift from the log lines of a playback that used no shift. True if it can be corrected."""
+    """Read the shift from the log lines of a playback that used the usual one. True if it can be corrected."""
     stopped = _STOPPED.search(log)
     if not stopped:
         return False
     expected, actual = ([int(value) for value in stopped.groups()[i:i + 4]] for i in (0, 4))
-    shift = actual[2] - expected[2]
-    if (expected[:2] != actual[:2] or not 0 < shift <= MAX_SHIFT or
-            (actual[3] - expected[3]) & 0xffffffff != shift):
+    error = actual[2] - expected[2]
+    shift = USUAL_SHIFT + error
+    if (expected[:2] != actual[:2] or not error or not 0 <= shift <= MAX_SHIFT or
+            (actual[3] - expected[3] - error) & 0xffffffff):
         return False  # The match itself would differ.
     known = _read_shifts(root)
     known[_key(path)] = shift
@@ -192,7 +201,7 @@ def prepare(path, root):
         return path
     if path.stat().st_size > MAX_REPLAY:
         raise ValueError('리플레이 파일이 너무 커서 전체 맵으로 재생할 수 없습니다.')
-    data = convert(path.read_bytes(), known_shift(path, root) or 0)
+    data = convert(path.read_bytes(), USUAL_SHIFT if (shift := known_shift(path, root)) is None else shift)
     folder = Path(root) / 'Playback' / 'Observer'
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / path.name

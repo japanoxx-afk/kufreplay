@@ -33,7 +33,7 @@ COLUMNS = [('date', '경기 시각', 150, False), ('map', '지도', 170, True), 
            ('duration', '길이', 65, False), ('pin', '영구저장', 70, False), ('upload', 'RTS Arena', 110, False),
            ('compat', '재생', 160, False)]
 VIEW_NAMES = {observer_view.RECORDED: '관전자 시점', observer_view.SPECTATED: '전체 맵 가능',
-              observer_view.ADDED: '전체 맵 시험 중', '': '공식 리플레이'}
+              observer_view.ADDED: '전체 맵 가능 (시험용)', '': '공식 리플레이'}
 NATIVE_SHORTCUTS = [
     ('Space', '일시정지 / 다시 재생'),
     ('< / >', '10초 뒤로 / 10초 앞으로'),
