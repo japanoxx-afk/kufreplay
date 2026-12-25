@@ -64,6 +64,20 @@ class ObserverViewTests(unittest.TestCase):
         self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(),
                          make(3)(match([*slots, (3, 3000)], names, 2)))
 
+    def test_added_spectator_sends_the_turn_messages_that_the_game_waits_for(self):
+        message = lambda sender, *body: struct.pack('<4I', 4, 12 + len(body[0]), 30, sender) + struct.pack(
+            '<I', len(body[0])) + body[0]
+        turn = lambda sender: message(sender, struct.pack('<H', 98)) + message(sender, struct.pack('<2H2I', 1004, sender, 7, 20))
+        batch = lambda *parts: b''.join(parts) + struct.pack('<6I', 5, 16, 30, 0, 0, 0)
+        train = message(1, struct.pack('<2HI', 400, 1, 0))
+        end = lambda commands: struct.pack('<8I', 6, 24, 60, 7, 0, 90, 2, commands)
+        head = lambda slots, view: match(slots, ['가', '나'], view)[:-32]
+        slots = [(3, 1000), (3, 2000)]
+        self.path.write_bytes(head(slots, 0) + batch(turn(0), train, turn(1)) + batch(turn(1)) + end(8))
+        self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(),
+                         head([*slots, (3, 3000)], 2) + batch(turn(0), train, turn(1), turn(2)) +
+                         batch(turn(1), turn(2)) + end(12))
+
     def test_other_matches_are_left_alone(self):
         for data in (match([(1, 1000), (2, 2000)], ['가'], 0, network=0),
                      match([(3, 1000), (2, 2000)], ['가'], 0),
