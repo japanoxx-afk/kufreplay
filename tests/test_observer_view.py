@@ -47,6 +47,23 @@ class ObserverViewTests(unittest.TestCase):
         self.assertEqual(copy.read_bytes(), match([(3, 1000), (3, 2000), (3, 3000)], ['가', '나'], 2))
         self.assertEqual(native_replay.inspect(copy).match.names, ('가', '나'))
 
+    def test_learned_shift_corrects_only_the_call_count(self):
+        slots, names = [(3, 1000), (3, 2000)], ['가', '나']
+        check = lambda kind, *values: struct.pack('<6I', kind, 16, *values)
+        make = lambda extra: (lambda data: data[:-32] + check(3, 20, 0, 0, 0) + check(5, 20, 981126850, 12 + extra,
+                              982169352 + extra) + struct.pack('<8I', 6, 24, 30, 7, 20 + extra, 90 + extra, 1, 1))
+        self.path.write_bytes(make(0)(match(slots, names, 0)))
+        line = ('2026-12-25 17:20:49 Playback stopped: after batch 1 expected tick=20 seed=981126850 rng=12 '
+                'checksum=982169352 actual tick=20 seed={} rng=15 checksum={}')
+        self.assertFalse(observer_view.learn(self.path, self.root, 'Playback started: 1 batches'))
+        self.assertFalse(observer_view.learn(self.path, self.root, line.format(1, 982169355)))
+        self.assertFalse(observer_view.learn(self.path, self.root, line.format(981126850, 982169399)))
+        self.assertIsNone(observer_view.known_shift(self.path, self.root))
+        self.assertTrue(observer_view.learn(self.path, self.root, line.format(981126850, 982169355)))
+        self.assertEqual(observer_view.known_shift(self.path, self.root), 3)
+        self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(),
+                         make(3)(match([*slots, (3, 3000)], names, 2)))
+
     def test_other_matches_are_left_alone(self):
         for data in (match([(1, 1000), (2, 2000)], ['가'], 0, network=0),
                      match([(3, 1000), (2, 2000)], ['가'], 0),

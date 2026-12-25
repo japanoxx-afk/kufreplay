@@ -4,19 +4,33 @@ The start record of a .kufrpl names the slot whose view the game shows. The
 recordings of different people in one match differ only in that slot, a host
 flag and the start time (and the final state if one of them stayed longer), so
 a copy can be shown from any participant's place. The original is never changed.
+
+A match without a spectator gets one in the next free slot. Setting up the map
+then makes a few more random calls. The game reseeds afterwards, so the match
+itself stays the same, but the call count, and the checksum that includes it,
+stay higher by a constant. That constant is read from the game's log after its
+first check fails, and only accepted if the seed is equal and nothing else in
+the checksum changed. The game still compares every later seed and checksum.
 """
+import json
 import os
+import re
 import struct
 import uuid
 from pathlib import Path
 
 from match_policy import OBSERVER_RACE, REMOTE_HUMAN, player_name
 from native_replay import HEADER, MAX_REPLAY, NAMES, SLOT, SLOTS, START_SIZE, inspect
+from replay_store import atomic_json
 
 COUNT, VIEW, HOST = 30, 800, 824     # Offsets inside the start record
 START_COMMAND, START_COMMAND_SIZE = 1007, 108
 RACES = 20                           # Of 11 slots, inside the start command record
+CHECKS = (3, 5, 6)                   # Records: [u32 tick, u32 seed, u32 random calls, u32 checksum]
+MAX_SHIFT = 4096
 KEEP = 5
+_STATE = r'tick=(\d+) seed=(\d+) rng=(\d+) checksum=(\d+)'
+_STOPPED = re.compile(r'Playback stopped: .*?expected ' + _STATE + ' actual ' + _STATE)
 
 RECORDED, SPECTATED, ADDED = 'recorded', 'spectated', 'added'
 
@@ -65,7 +79,19 @@ def _start_command(data):
     raise ValueError('리플레이의 시작 명령을 찾지 못해 전체 맵으로 재생할 수 없습니다.')
 
 
-def convert(data):
+def _shift_checks(data, shift):
+    offset = HEADER
+    while offset + 8 <= len(data):
+        kind, size = struct.unpack_from('<2I', data, offset)
+        offset += 8
+        if kind in CHECKS and size >= 16 and offset + 16 <= len(data):
+            tick, _, calls, checksum = struct.unpack_from('<4I', data, offset)
+            if calls:  # Zero before the map exists.
+                struct.pack_into('<2I', data, offset + 8, (calls + shift) & 0xffffffff, (checksum + shift) & 0xffffffff)
+        offset += size
+
+
+def convert(data, shift=0):
     """Replay bytes that show the match from a spectator's place."""
     data, base = bytearray(data), HEADER + 8
     kind, slot = _plan(data[base:base + START_SIZE])
@@ -77,9 +103,50 @@ def convert(data):
         struct.pack_into('<I', data, command + RACES + slot * 4, OBSERVER_RACE)
         struct.pack_into('<I', data, base + SLOTS + slot * SLOT.size + 4, OBSERVER_RACE)
         struct.pack_into('<H', data, base + COUNT, slot + 2)
+        if shift:
+            _shift_checks(data, shift)
     struct.pack_into('<I', data, base + VIEW, slot)
     data[base + HOST] = slot == 0
     return bytes(data)
+
+
+def _read_shifts(root):
+    try:
+        value = json.loads(_shift_file(root).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _shift_file(root):
+    return Path(root) / 'Playback' / 'observer-shifts.json'
+
+
+def known_shift(path, root):
+    """Extra random calls measured for this match, or None."""
+    value = _read_shifts(root).get(_key(path))
+    return value if type(value) is int and 0 <= value <= MAX_SHIFT else None
+
+
+def _key(path):
+    return f'{Path(path).name}|{Path(path).stat().st_size}'
+
+
+def learn(path, root, log):
+    """Read the shift from the log lines of a playback that used no shift. True if it can be corrected."""
+    stopped = _STOPPED.search(log)
+    if not stopped:
+        return False
+    expected, actual = ([int(value) for value in stopped.groups()[i:i + 4]] for i in (0, 4))
+    shift = actual[2] - expected[2]
+    if (expected[:2] != actual[:2] or not 0 < shift <= MAX_SHIFT or
+            (actual[3] - expected[3]) & 0xffffffff != shift):
+        return False  # The match itself would differ.
+    known = _read_shifts(root)
+    known[_key(path)] = shift
+    _shift_file(root).parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(_shift_file(root), known)
+    return True
 
 
 def prepare(path, root):
@@ -90,7 +157,7 @@ def prepare(path, root):
         return path
     if path.stat().st_size > MAX_REPLAY:
         raise ValueError('리플레이 파일이 너무 커서 전체 맵으로 재생할 수 없습니다.')
-    data = convert(path.read_bytes())
+    data = convert(path.read_bytes(), known_shift(path, root) or 0)
     folder = Path(root) / 'Playback' / 'Observer'
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / path.name

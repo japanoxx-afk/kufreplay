@@ -30,14 +30,19 @@ def log_size(game):
         return 0
 
 
-def _started(game, offset):
+def log_since(game, offset):
+    """What the game has written to its replay log after offset."""
     try:
         with log_path(game).open('rb') as stream:
             size = stream.seek(0, os.SEEK_END)
             stream.seek(offset if offset <= size else 0)
-            return STARTED in stream.read(1024 * 1024)
+            return stream.read(1024 * 1024)
     except OSError:
-        return False
+        return b''
+
+
+def _started(game, offset):
+    return STARTED in log_since(game, offset)
 
 
 def _wait(condition, timeout, step=.5):
