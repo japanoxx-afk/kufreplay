@@ -32,8 +32,9 @@ FILTERS = ('전체', '멀티플레이', '영구저장', '전송 대기', '공식
 COLUMNS = [('date', '경기 시각', 150, False), ('map', '지도', 170, True), ('players', '플레이어', 240, True),
            ('duration', '길이', 65, False), ('pin', '영구저장', 70, False), ('upload', 'RTS Arena', 110, False),
            ('compat', '재생', 160, False)]
-VIEW_NAMES = {observer_view.RECORDED: '관전자 시점', observer_view.SPECTATED: '전체 맵 가능',
-              observer_view.ADDED: '전체 맵 가능 (시험용)', '': '공식 리플레이'}
+VIEW_NAMES = {observer_view.RECORDED: '전체 맵', observer_view.SPECTATED: '전체 맵',
+              observer_view.ADDED: '전체 맵', '': '기록된 시점'}
+WHOLE_MAP = (observer_view.SPECTATED, observer_view.ADDED)  # Shown from a converted copy
 NATIVE_SHORTCUTS = [
     ('Space', '일시정지 / 다시 재생'),
     ('< / >', '10초 뒤로 / 10초 앞으로'),
@@ -201,7 +202,7 @@ class Launcher:
         self.menu = tk.Menu(self.root, tearoff=False, bg=theme.FIELD, fg=theme.TEXT, activebackground=theme.SELECT,
                             activeforeground=theme.TEXT, disabledforeground='#737a89', relief='flat', borderwidth=1)
         for index, (key, title, command) in enumerate((
-                ('play', '재생', self.play), ('whole', '전체 맵으로 재생', self.play_whole), ('build', '빌드오더', self.show_build_order),
+                ('play', '재생', self.play), ('recorded', '기록된 시점으로 재생', self.play_recorded), ('build', '빌드오더', self.show_build_order),
                 ('pin', '영구저장', self.toggle_pin), ('send', 'RTS Arena로 보내기', self.send_selected),
                 ('link', '사이트에서 보기', self.open_match))):
             button = ttk.Button(actions, text=title, command=command,
@@ -470,7 +471,7 @@ class Launcher:
         item = self.current()
         state = self.upload_state(item) if item else ('', '', '')
         allowed = {'play': bool(item) and not item['compat'].startswith(('32비트', '재생 불가', '초기화')),
-                   'whole': bool(item) and item.get('view') in (observer_view.SPECTATED, observer_view.ADDED),
+                   'recorded': bool(item) and item.get('view') in WHOLE_MAP,
                    'build': bool(item), 'pin': bool(item) and not item['native'],
                    'send': state[0] in ('waiting', 'old', 'off'), 'link': bool(state[2])}
         for key, (button, index) in self.actions.items():
@@ -502,16 +503,16 @@ class Launcher:
         if not item or str(self.actions['play'][0]['state']) == 'disabled':
             return
         path, game = item['path'], self.game_path.get()
-        if item['native']:
-            self.play_native(path, game)
+        if item['native']:  # The whole map whenever the match allows it.
+            self.play_native(path, game, whole=item['view'] if item['view'] in WHOLE_MAP else '')
         else:
             self.work(lambda: launch_engine(game, self.store, mode='steam-play', replay=path),
                       lambda pid: self.status.set(f'리플레이를 불러오는 중입니다. (PID {pid})'), key='launch')
 
-    def play_whole(self):
+    def play_recorded(self):
         item = self.current()
-        if item and item.get('view') in (observer_view.SPECTATED, observer_view.ADDED):
-            self.play_native(item['path'], self.game_path.get(), whole=item['view'])
+        if item and item.get('view') in WHOLE_MAP:
+            self.play_native(item['path'], self.game_path.get())
 
     def play_native(self, path, game, whole=''):
         hide = self.store.config.get('hide_toolbar', True)
@@ -543,7 +544,7 @@ class Launcher:
                 self.status.set('전체 맵 재생에 맞게 고쳤습니다. 게임 창을 닫으면 자동으로 다시 재생합니다. 처음 한 번만 필요합니다.')
                 self.replay_when_closed(turn, path, game, time.time() + 600)
             else:
-                self.status.set('이 경기는 전체 맵으로 재생할 수 없습니다. 재생 버튼으로 기록된 시점을 볼 수 있습니다.')
+                self.status.set('이 경기는 전체 맵으로 재생할 수 없습니다. 기록된 시점으로 재생을 눌러 주세요.')
         elif time.time() < deadline:
             started = 'Playback started' in log
             self.root.after(1000, lambda: self.follow_added(

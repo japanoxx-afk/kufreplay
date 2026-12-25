@@ -61,3 +61,14 @@ class LauncherQueueTests(unittest.TestCase):
             app.follow_added(turn, 'a', 'game', 0, time.time() + 60)
             app.follow_added(object(), 'a', 'game', 0, time.time() + 60)
         self.assertEqual((len(played), len(shown)), (1, 2))
+
+    def test_play_shows_the_whole_map_whenever_possible(self):
+        app, played = Launcher.__new__(Launcher), []
+        app.actions = {'play': ({'state': 'normal'}, 0)}
+        app.game_path = SimpleNamespace(get=lambda: 'game')
+        app.play_native = lambda path, game, whole='': played.append(whole)
+        for view in ('spectated', 'added', 'recorded', ''):  # The last one: single player, computers or no free slot.
+            app.current = lambda: {'path': 'a', 'native': True, 'view': view}
+            app.play()
+            app.play_recorded()
+        self.assertEqual(played, ['spectated', '', 'added', '', '', ''])
