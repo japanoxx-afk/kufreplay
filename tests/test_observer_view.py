@@ -1,0 +1,78 @@
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import native_replay
+import observer_view
+from test_native_replay import official
+
+BASE = native_replay.HEADER + 8
+
+
+def match(slots, names, view, network=1):
+    data = bytearray(official(slots, names, network=network))
+    struct.pack_into('<I', data, BASE + observer_view.VIEW, view)
+    data[BASE + observer_view.HOST] = view == 0
+    races = [slots[i][1] if i < len(slots) else 1000 for i in range(11)]
+    command = struct.pack('<3I2HI11I11I', 20, 0, 96, 1007, 0, 12345, *races, 0, *[3] * 10)
+    record = struct.pack('<2I', 4, len(command)) + command
+    return bytes(data[:-32]) + record + bytes(data[-32:])
+
+
+class ObserverViewTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.path = self.root / 'a_multi_p0_v1.5.kufrpl'
+
+    def test_player_recording_becomes_the_spectators_recording(self):
+        slots, names = [(3, 1000), (3, 2000), (3, 3000)], ['가', '나', '관전자']
+        self.path.write_bytes(match(slots, names, 0))
+        self.assertEqual(observer_view.available(self.path), observer_view.SPECTATED)
+        copy = observer_view.prepare(self.path, self.root)
+        self.assertEqual(copy.read_bytes(), match(slots, names, 2))
+        self.assertEqual(self.path.read_bytes(), match(slots, names, 0))
+        self.assertEqual(observer_view.available(copy), observer_view.RECORDED)
+        self.assertEqual(observer_view.prepare(copy, self.root), copy)
+
+    def test_match_without_spectator_gets_one_in_the_free_slot(self):
+        self.path.write_bytes(match([(3, 1000), (3, 2000)], ['가', '나'], 1))
+        self.assertEqual(observer_view.available(self.path), observer_view.ADDED)
+        copy = observer_view.prepare(self.path, self.root)
+        self.assertEqual(copy.read_bytes(), match([(3, 1000), (3, 2000), (3, 3000)], ['가', '나'], 2))
+        self.assertEqual(native_replay.inspect(copy).match.names, ('가', '나'))
+
+    def test_other_matches_are_left_alone(self):
+        for data in (match([(1, 1000), (2, 2000)], ['가'], 0, network=0),
+                     match([(3, 1000), (2, 2000)], ['가'], 0),
+                     match([(3, 1000 + i % 2 * 1000) for i in range(8)], list('가나다라마바사아'), 0), b'KUFRPL01'):
+            self.path.write_bytes(data)
+            self.assertEqual(observer_view.available(self.path), '')
+        with self.assertRaises(ValueError):
+            observer_view.convert(match([(1, 1000), (2, 2000)], ['가'], 0, network=0))
+
+    def test_files_put_into_the_launcher_folder_are_listed(self):
+        game, imports = self.root / 'game' / 'KingdomUnderFire.exe', self.root / 'Replays'
+        own = game.parent / 'Replay' / 'records'
+        own.mkdir(parents=True)
+        imports.mkdir()
+        data = match([(3, 1000), (3, 2000)], ['가', '나'], 0)
+        (own / 'mine_multi_p0.kufrpl').write_bytes(data)
+        (imports / 'mine_multi_p0.kufrpl').write_bytes(data)
+        self.path.write_bytes(data)
+        added = native_replay.import_file(self.path, imports)
+        self.assertEqual(native_replay.import_file(self.path, imports), added)
+        self.path.write_bytes(data + b'x')
+        self.assertNotEqual(native_replay.import_file(self.path, imports), added)
+        rows = [(path.name[:4], info['imported']) for path, info in native_replay.listing(game, None, imports)]
+        self.assertEqual(sorted(rows), [('a_mu', True), ('a_mu', True), ('mine', False)])
+        self.assertEqual(len(native_replay.listing(game)), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

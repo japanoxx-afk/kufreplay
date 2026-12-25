@@ -255,10 +255,11 @@ def folders(game, extra=None):
     return found
 
 
-def listing(game, extra=None):
-    """Newest first: [(path, info)]."""
-    items = {}
-    for folder in folders(game, extra):
+def listing(game, extra=None, imports=None):
+    """Newest first: [(path, info)]. imports is the launcher's own folder, where people put files from others."""
+    items, own = {}, set()
+    for folder in [*folders(game, extra), *([Path(imports)] if imports else [])]:
+        imported = imports is not None and folder == Path(imports)
         for path in folder.rglob('*' + EXTENSION):
             if len(items) >= MAX_FILES:
                 break
@@ -269,14 +270,40 @@ def listing(game, extra=None):
                 stat = path.stat()
             except OSError:
                 continue
+            if imported and (path.name, stat.st_size) in own:
+                continue  # A copy of a match that the game's folder already has.
+            own.add((path.name, stat.st_size))
             when = datetime.fromtimestamp(stat.st_mtime)
             if stamp := STAMP.search(path.name):
                 try:
                     when = datetime.strptime(stamp[1], '%Y-%m-%d_%H-%M-%S')
                 except ValueError:
                     pass
-            items[path] = {'when': when, 'size': stat.st_size, 'multiplayer': '_multi_p' in path.name.lower()}
+            items[path] = {'when': when, 'size': stat.st_size, 'multiplayer': '_multi_p' in path.name.lower(),
+                           'imported': imported}
     return sorted(items.items(), key=lambda item: item[1]['when'], reverse=True)
+
+
+def import_file(source, folder):
+    """Copy a replay from somebody else into the launcher's folder."""
+    source, folder = Path(source), Path(folder)
+    if source.stat().st_size > MAX_REPLAY:
+        raise ValueError('리플레이 파일이 너무 큽니다')
+    with source.open('rb') as stream:
+        if stream.read(len(MAGIC)) != MAGIC:
+            raise ValueError('킹덤언더파이어 공식 리플레이 파일이 아닙니다')
+    target = folder / source.name
+    if target.exists():
+        if target.samefile(source) or target.read_bytes() == source.read_bytes():
+            return target
+        target = folder / f'{source.stem}_{uuid.uuid4().hex[:8]}{EXTENSION}'
+    temporary = folder / f'{uuid.uuid4().hex}.partial'
+    try:
+        shutil.copyfile(source, temporary)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
 
 
 def steam_executable():

@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 
 import arena
 import native_replay
+import observer_view
 import replay_toolbar
 import self_update
 import theme
@@ -31,6 +32,8 @@ FILTERS = ('전체', '멀티플레이', '영구저장', '전송 대기', '공식
 COLUMNS = [('date', '경기 시각', 150, False), ('map', '지도', 170, True), ('players', '플레이어', 240, True),
            ('duration', '길이', 65, False), ('pin', '영구저장', 70, False), ('upload', 'RTS Arena', 110, False),
            ('compat', '재생', 160, False)]
+VIEW_NAMES = {observer_view.RECORDED: '관전자 시점', observer_view.SPECTATED: '전체 맵 가능',
+              observer_view.ADDED: '전체 맵 시험 중', '': '공식 리플레이'}
 NATIVE_SHORTCUTS = [
     ('Space', '일시정지 / 다시 재생'),
     ('< / >', '10초 뒤로 / 10초 앞으로'),
@@ -198,7 +201,7 @@ class Launcher:
         self.menu = tk.Menu(self.root, tearoff=False, bg=theme.FIELD, fg=theme.TEXT, activebackground=theme.SELECT,
                             activeforeground=theme.TEXT, disabledforeground='#737a89', relief='flat', borderwidth=1)
         for index, (key, title, command) in enumerate((
-                ('play', '재생', self.play), ('build', '빌드오더', self.show_build_order),
+                ('play', '재생', self.play), ('whole', '전체 맵으로 재생', self.play_whole), ('build', '빌드오더', self.show_build_order),
                 ('pin', '영구저장', self.toggle_pin), ('send', 'RTS Arena로 보내기', self.send_selected),
                 ('link', '사이트에서 보기', self.open_match))):
             button = ttk.Button(actions, text=title, command=command,
@@ -360,7 +363,8 @@ class Launcher:
 
         def run():
             moved = native_replay.set_aside(game, self.store.root, since, extra) if skip else 0
-            seen = [(str(path), info['size']) for path, info in native_replay.listing(game, extra)]
+            seen = [(str(path), info['size']) for path, info in native_replay.listing(game, extra, self.store.replays)]
+            seen += sorted(path.name for path in self.store.replays.glob('*.kufreplay'))
             return moved, seen, self.load_items(game) if seen != self.native_seen else None
 
         def done(result):
@@ -401,15 +405,16 @@ class Launcher:
                           'when': datetime.fromisoformat(info['recorded_at']).astimezone().replace(tzinfo=None),
                           'players': info.get('_player_names_display', '이름 정보 없음'), 'duration': replay_time(info),
                           'multiplayer': info.get('recording_mode') == 'multiplayer', 'computer': match.excluded})
-        for path, info in native_replay.listing(game, self.store.config.get('native_folder')):
-            replay = native_replay.inspect(path)
+        for path, info in native_replay.listing(
+                game, self.store.config.get('native_folder'), self.store.replays):
             try:
+                replay, view = native_replay.inspect(path), observer_view.available(path)
                 self.uploader.verdict(path)
             except OSError:
                 continue
             match, seconds = replay.match, replay.ticks * replay.interval // 1000
             names = ', '.join(match.names) or '이름 정보 없음'
-            items.append({'path': path, 'native': True, 'pinned': False, 'compat': '공식 리플레이',
+            items.append({'path': path, 'native': True, 'pinned': False, 'compat': VIEW_NAMES[view], 'view': view,
                           'map': Path(replay.map_name).stem or '지도 정보 없음', 'when': info['when'],
                           'players': names + (f' + 컴퓨터 {match.computers}' if match.computers else ''),
                           'duration': f'{seconds // 60}:{seconds % 60:02d}' if seconds else '-',
@@ -465,6 +470,7 @@ class Launcher:
         item = self.current()
         state = self.upload_state(item) if item else ('', '', '')
         allowed = {'play': bool(item) and not item['compat'].startswith(('32비트', '재생 불가', '초기화')),
+                   'whole': bool(item) and item.get('view') in (observer_view.SPECTATED, observer_view.ADDED),
                    'build': bool(item), 'pin': bool(item) and not item['native'],
                    'send': state[0] in ('waiting', 'old', 'off'), 'link': bool(state[2])}
         for key, (button, index) in self.actions.items():
@@ -502,12 +508,17 @@ class Launcher:
             self.work(lambda: launch_engine(game, self.store, mode='steam-play', replay=path),
                       lambda pid: self.status.set(f'리플레이를 불러오는 중입니다. (PID {pid})'), key='launch')
 
-    def play_native(self, path, game):
+    def play_whole(self):
+        item = self.current()
+        if item and item.get('view') in (observer_view.SPECTATED, observer_view.ADDED):
+            self.play_native(item['path'], self.game_path.get(), whole=True)
+
+    def play_native(self, path, game, whole=False):
         hide = self.store.config.get('hide_toolbar', True)
 
         def run():
             offset = replay_toolbar.log_size(game)
-            native_replay.play(path)
+            native_replay.play(observer_view.prepare(path, self.store.root) if whole else path)
             if hide and not (self.toolbar_thread and self.toolbar_thread.is_alive()):
                 self.toolbar_thread = threading.Thread(target=self.hide_toolbar, args=(game, offset), daemon=True)
                 self.toolbar_thread.start()
@@ -716,9 +727,11 @@ class Launcher:
     # ── Settings ───────────────────────────────────────────────
 
     def import_replay(self):
-        path = filedialog.askopenfilename(filetypes=[('KUF 리플레이', '*.kufreplay')])
+        path = filedialog.askopenfilename(filetypes=[('KUF 리플레이', '*.kufrpl *.kufreplay')])
         if path:
-            self.import_with(lambda: self.store.import_file(path))
+            native = path.lower().endswith(native_replay.EXTENSION)
+            self.import_with(lambda: native_replay.import_file(path, self.store.replays) if native else
+                             self.store.import_file(path))
 
     def migrate(self):
         path = filedialog.askdirectory(title='이전 리플레이 폴더 선택 (원본은 그대로 둡니다)')

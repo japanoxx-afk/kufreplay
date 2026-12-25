@@ -322,7 +322,8 @@ class ReplayUploader:
             reason = match.reason
         elif stat.st_size > MAX_REPLAY:
             reason = '파일이 너무 큼'
-        elif path.suffix.lower() != native_replay.EXTENSION and not recorded_here(path, self.store.root):
+        elif (path.parent == self.store.replays if path.suffix.lower() == native_replay.EXTENSION else
+              not recorded_here(path, self.store.root)):
             reason = '가져온 파일'
         else:
             reason = ''
