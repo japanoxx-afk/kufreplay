@@ -121,6 +121,7 @@ class Launcher:
         ttk.Label(side, text='리플레이 런처', style='SideMuted.TLabel').pack(anchor='w', padx=px(8), pady=(px(2), px(20)))
         self.game_button = ttk.Button(side, text='게임 실행', style='Play.TButton', command=self.start_game)
         self.game_button.pack(fill='x')
+        ttk.Button(side, text='에러 리포트', command=self.open_report).pack(fill='x', pady=(px(8), 0))
         self.native_on = tk.BooleanVar(value=self.store.config.get('native_record', True))
         self.native_switch = ttk.Checkbutton(side, text='리플레이 기록', variable=self.native_on,
                                              style='Side.TCheckbutton', command=self.toggle_record)
@@ -230,8 +231,8 @@ class Launcher:
         row.pack(anchor='w')
         self.buttons(row, ('지금 확인', self.upload_now), ('RTS Arena 열기', self.open_site))
         body = self.panel(page, 2, '에러 리포트',
-                          '게임이나 런처에 문제가 생기면 로그와 게임 버전을 보내 주세요. 보내기 전에 내용을 볼 수 있습니다.')
-        self.buttons(body, ('에러 리포트 보내기', self.open_report), ('ZIP으로 저장', self.export_report_zip),
+                          '게임이나 런처에 문제가 생기면 왼쪽 게임 실행 아래의 에러 리포트를 눌러 보내 주세요. 보내기 전에 내용을 볼 수 있습니다.')
+        self.buttons(body, ('ZIP으로 저장', self.export_report_zip),
                      ('로그 폴더 열기', self.open_errors))
 
     def build_settings(self, page):
