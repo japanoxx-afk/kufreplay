@@ -1,0 +1,123 @@
+name: build
+on:
+  push:
+    branches: [main, 'claude/**']
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -s tests -v
+      - run: cmd /c native\test.cmd
+      - run: python -m pip install "pyinstaller==6.*"
+      - name: Build
+        shell: pwsh
+        env:
+          ARENA_UPLOAD_TOKEN: ${{ secrets.ARENA_UPLOAD_TOKEN }}
+        run: ./build.ps1 -Python (Get-Command python).Source
+      - name: Start the built launcher
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem dist -Recurse -Filter KUFReplayLauncher.exe).FullName
+          $process = Start-Process $exe -PassThru
+          Start-Sleep 15
+          if ($process.HasExited) { throw "Launcher exited with code $($process.ExitCode)" }
+          $title = (Get-Process KUFReplayLauncher | Where-Object MainWindowTitle | Select-Object -First 1).MainWindowTitle
+          Get-Process KUFReplayLauncher | Stop-Process -Force
+          if ($title -notmatch '\d+\.\d+\.\d+') { throw "Unexpected window: $title" }
+      - name: Update an older launcher to the built one
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed --paths src --distpath build/old --name old tests/update_driver.py
+          if ($LASTEXITCODE -ne 0) { throw 'Driver build failed' }
+          $new = (Get-ChildItem dist -Recurse -Filter KUFReplayLauncher.exe).FullName
+          $version = python -c "import sys; sys.path.insert(0, 'src'); from updater import VERSION; print(VERSION)"
+          $app = Join-Path $env:RUNNER_TEMP 'update app'
+          $data = Join-Path $env:LOCALAPPDATA 'KUFReplay'
+          New-Item -ItemType Directory -Force $app, $data | Out-Null
+          $target = Join-Path $app 'KUFReplayLauncher.exe'
+          function Update($wanted) {
+            Copy-Item build/old/old.exe $target -Force
+            Remove-Item "$target.old" -ErrorAction SilentlyContinue
+            Start-Process $target -ArgumentList "`"$new`"", $wanted, "`"$data`"" -Wait:$false
+            $result = Join-Path $data 'result.txt'
+            for ($i = 0; $i -lt 120 -and -not (Test-Path $result); $i++) { Start-Sleep 1 }
+            $text = Get-Content $result -Raw; Remove-Item $result; Write-Host "Wanted $wanted, result: $text"
+            return $text
+          }
+          if ((Update $version) -ne 'updated') { throw 'Update failed' }
+          if ((Get-FileHash $target).Hash -ne (Get-FileHash $new).Hash) { throw 'Launcher was not replaced' }
+          Start-Sleep 20
+          if (-not (Get-Process KUFReplayLauncher -ErrorAction SilentlyContinue)) { throw 'New launcher is not running' }
+          if (Test-Path "$target.old") { throw 'Old launcher was not removed' }
+          Get-Process KUFReplayLauncher | Stop-Process -Force
+          Start-Sleep 3
+          if ((Update '99.0.0') -eq 'updated') { throw 'A wrong version was accepted' }
+          if ((Get-FileHash $target).Hash -ne (Get-FileHash build/old/old.exe).Hash) { throw 'Old launcher was not restored' }
+          Start-Sleep 3
+          if (Get-Process KUFReplayLauncher -ErrorAction SilentlyContinue) { throw 'Rejected launcher is still running' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KUFReplayLauncher
+          path: dist/*/KUFReplayLauncher.exe*
+          if-no-files-found: error
+  # Publishes a new VERSION by itself once everything above has passed. A pushed tag or a release
+  # that was created on the web for that version gets its files here too.
+  release:
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/claude/project-thread-hpikbb'))
+    needs: windows
+    runs-on: ubuntu-latest
+    concurrency: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find out whether this version is new
+        id: version
+        run: |
+          version=$(sed -n "s/^VERSION = '\([0-9]*\.[0-9]*\.[0-9]*\)'$/\1/p" src/updater.py)
+          test -n "$version"
+          tag="v$version"
+          publish=true
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+          elif [ -n "$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .id")" ]; then
+            publish=false  # Released before.
+          else
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag" || publish=false  # Older than the latest.
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "$tag publish=$publish"
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.publish == 'true'
+        with:
+          name: KUFReplayLauncher
+          path: out
+      - name: Publish
+        if: steps.version.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          # Launchers look only at the latest full release, so it becomes one after the files are there.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "KUF 리플레이 런처 $TAG" --generate-notes
+          find out -type f -name 'KUFReplayLauncher.exe*' -print0 | xargs -0 gh release upload "$TAG" --clobber
+          gh release edit "$TAG" --prerelease=false --latest
+      - name: One-time check that this job may create a release
+        run: |
+          gh release create test-auto-publish --target "$GITHUB_SHA" --prerelease --title 'Automatic publishing test' --notes 'Deleted again by the same job.'
+          gh release view test-auto-publish --json tagName,isPrerelease
+          gh release delete test-auto-publish --cleanup-tag --yes

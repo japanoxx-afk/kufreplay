@@ -4,6 +4,7 @@ import json
 import struct
 import zipfile
 from dataclasses import dataclass
+import native_replay
 from engine import ADAPTER, BOOTSTRAP, MAX_TRACE, RULES, parse_trace, supported_game_hash
 from replay_store import validate, ALLOWED, MAX_TOTAL, MAX_MANIFEST
 from build_order_catalog import UNIT_NAMES, COMMAND_NAMES
@@ -107,6 +108,8 @@ def decode_build_order(trace, interval_ms=30, population=None):
 
 
 def load_build_order(path):
+    if str(path).lower().endswith(native_replay.EXTENSION):
+        return decode_build_order(*native_replay.commands(path, WINDOW_MS))
     metadata = validate(path)
     if metadata['adapter_id'] != ADAPTER or not supported_game_hash(metadata['game_sha256']):
         raise ValueError('이 게임 빌드의 빌드오더 분석은 아직 지원하지 않습니다.')

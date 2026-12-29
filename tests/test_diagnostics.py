@@ -132,3 +132,12 @@ class DiagnosticsTests(unittest.TestCase):
                 run.assert_not_called()
             self.assertIn(hashlib.sha256(game.read_bytes()).hexdigest(),
                 (store.root/'Errors/game-build.json').read_text())
+
+    def test_x64_build_is_reported_separately(self):
+        with tempfile.TemporaryDirectory() as d:
+            game=Path(d)/'KingdomUnderFire.exe'
+            game.write_bytes(b'MZ'+bytes(58)+(64).to_bytes(4,'little')+b'PE\0\0'+(0x8664).to_bytes(2,'little')+bytes(40))
+            with patch('engine.subprocess.run') as run:
+                with self.assertRaisesRegex(ValueError,'GB02'):
+                    launch_engine(game,Store(Path(d)/'data'))
+                run.assert_not_called()

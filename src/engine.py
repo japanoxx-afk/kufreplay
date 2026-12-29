@@ -16,13 +16,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from replay_store import Store, validate, REQUIRED, ALLOWED, MAX_TOTAL, MAX_MANIFEST, atomic_json
 from updater import VERSION
-from diagnostics import archive_engine_log, game_identity, record_game_identity
+from diagnostics import archive_engine_log, game_identity, record_game_identity, log_error
+from match_policy import inspect_trace
 
 ADAPTER = 'kuf-steam-1.416-experimental-v1'
 GAME_HASH = '69f2575ad14c78d3c6f7c15d0187234be005f06abf095d3f1bd602f1c3722868'
 UPDATED_GAME_HASH = 'd72bc8814c4e3c5614b893c79fde5ac13bf17fcaa7f830dff8f4e240126e5cfc'
 
 STEAM_26533758_HASH = 'b21e7a0a0a20671ad8b7a6743cb3f97811a1ee1184e2b718420be729fa38e203'
+
+X64_MACHINE = '0x8664'
 
 def supported_game_hash(digest):
     return digest in (GAME_HASH, UPDATED_GAME_HASH, STEAM_26533758_HASH)
@@ -400,6 +403,10 @@ def launch_engine(game, store, mode='record', replay=None):
     game=Path(game).resolve()
     identity=game_identity(game)
     record_game_identity(store.root,identity)
+    if identity.get('machine')==X64_MACHINE:
+        raise ValueError('GB02: 이 게임은 64비트 버전이라 예전 32비트 기록 엔진을 연결하지 않았습니다.\n'
+                         f"파일: {game}\nSHA256: {identity.get('sha256')}\n"
+                         '새 경기는 게임의 공식 리플레이 기능으로 기록됩니다. 예전 .kufreplay 파일은 64비트 게임에서 재생할 수 없습니다.')
     if not supported_game_hash(identity.get('sha256')):
         raise ValueError('GB01: 지원하지 않는 게임 빌드입니다. 후킹하지 않았습니다.\n'
                          f"파일: {game}\nSHA256: {identity.get('sha256', '읽기 실패')}\n"
@@ -446,6 +453,23 @@ def archive_capture(source,suffix):
     source.rename(target)
     return target
 
+SKIPPED_KEEP=3 # Undo margin for a wrong decision; never listed, reported or sent.
+
+def discard_excluded(source, store):
+    """Set aside a capture that must not become a replay. True when it was excluded."""
+    match=inspect_trace(source.read_bytes()) if source.stat().st_size<=MAX_TRACE else None
+    if match is None or not match.excluded:
+        return False
+    base=re.match(r'\d+_\d+\.partial',source.name)
+    archive_capture(source,'.skipped')
+    if base:
+        source.with_name(base[0]+'.population').unlink(missing_ok=True)
+    skipped=sorted(source.parent.glob('*.skipped*'),key=lambda p:p.stat().st_mtime,reverse=True)
+    for old in skipped[SKIPPED_KEEP:]:
+        old.unlink(missing_ok=True)
+    log_error(store.root,'match-skipped',f'{source.name}: {match.reason} slots={match.slots}')
+    return True
+
 def _collect_completed(game, store):
     result, errors=[], []
     inbox=store.root/'CaptureInbox'
@@ -474,6 +498,7 @@ def _collect_completed(game, store):
             continue
     for source in sources:
         try:
+            if discard_excluded(source,store): continue
             result.append(package_capture(source,game,store))
         except (ValueError,OSError,UnicodeError,zipfile.BadZipFile) as error:
             rejected=archive_capture(source,'.rejected')
@@ -485,6 +510,7 @@ def _collect_completed(game, store):
             continue
         try:
             if source.stat().st_size>MAX_TRACE: raise ValueError('기록 크기 제한 초과')
+            if discard_excluded(source,store): continue
             raw=source.read_bytes()
             try:
                 parse_trace(raw)
