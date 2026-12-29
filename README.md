@@ -95,6 +95,6 @@ Visual Studio 2022 C++ 빌드 도구가 필요합니다. 결과는 `dist\<버전
 
 리플레이 전송에는 업로드 토큰이 필요합니다. 빌드할 때 환경변수 `ARENA_UPLOAD_TOKEN`이 있으면 실행 파일에 넣습니다. GitHub Actions에서는 같은 이름의 저장소 Secret을 사용합니다. 토큰이 없는 빌드도 나머지 기능은 모두 작동합니다.
 
-`v0.5.4` 같은 태그를 올리면 GitHub Actions가 테스트와 빌드를 거쳐 릴리스를 만듭니다. 런처는 켤 때 이 릴리스를 확인합니다.
+`src/updater.py`의 `VERSION`을 올려 푸시하면 GitHub Actions가 테스트와 빌드를 통과한 뒤 새 버전을 자동으로 공개합니다. 버전이 그대로면 빌드와 테스트만 합니다. 런처는 켤 때 이 릴리스를 확인합니다.
 
 게임 파일과 사용자 기록은 저장소에 넣지 않습니다. 이전 기록은 [docs/HISTORY.md](docs/HISTORY.md), 32비트 엔진은 [docs/ENGINE_NATIVE.md](docs/ENGINE_NATIVE.md)에 있습니다.

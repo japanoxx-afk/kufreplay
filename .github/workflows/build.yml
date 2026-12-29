@@ -69,24 +69,55 @@ jobs:
           name: KUFReplayLauncher
           path: dist/*/KUFReplayLauncher.exe*
           if-no-files-found: error
+  # Publishes a new VERSION by itself once everything above has passed. A pushed tag or a release
+  # that was created on the web for that version gets its files here too.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/claude/project-thread-hpikbb'))
     needs: windows
     runs-on: ubuntu-latest
+    concurrency: release
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+      - name: Find out whether this version is new
+        id: version
+        run: |
+          version=$(sed -n "s/^VERSION = '\([0-9]*\.[0-9]*\.[0-9]*\)'$/\1/p" src/updater.py)
+          test -n "$version"
+          tag="v$version"
+          publish=true
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+          elif [ -n "$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .id")" ]; then
+            publish=false  # Released before.
+          else
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag" || publish=false  # Older than the latest.
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "$tag publish=$publish"
       - uses: actions/download-artifact@v4
+        if: steps.version.outputs.publish == 'true'
         with:
           name: KUFReplayLauncher
           path: out
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+      - name: Publish
+        if: steps.version.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          grep -qF "VERSION = '${TAG#v}'" src/updater.py
-          # A release published on the web starts as a pre-release without files.
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --prerelease --title "KUF 리플레이 런처 $TAG" --generate-notes
+          # Launchers look only at the latest full release, so it becomes one after the files are there.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "KUF 리플레이 런처 $TAG" --generate-notes
           find out -type f -name 'KUFReplayLauncher.exe*' -print0 | xargs -0 gh release upload "$TAG" --clobber
           gh release edit "$TAG" --prerelease=false --latest
+      - name: One-time check that this job may create a release
+        run: |
+          gh release create test-auto-publish --target "$GITHUB_SHA" --prerelease --title 'Automatic publishing test' --notes 'Deleted again by the same job.'
+          gh release view test-auto-publish --json tagName,isPrerelease
+          gh release delete test-auto-publish --cleanup-tag --yes
