@@ -116,8 +116,3 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "KUF 리플레이 런처 $TAG" --generate-notes
           find out -type f -name 'KUFReplayLauncher.exe*' -print0 | xargs -0 gh release upload "$TAG" --clobber
           gh release edit "$TAG" --prerelease=false --latest
-      - name: One-time check that this job may create a release
-        run: |
-          gh release create test-auto-publish --target "$GITHUB_SHA" --prerelease --title 'Automatic publishing test' --notes 'Deleted again by the same job.'
-          gh release view test-auto-publish --json tagName,isPrerelease
-          gh release delete test-auto-publish --cleanup-tag --yes
