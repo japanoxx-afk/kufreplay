@@ -126,32 +126,69 @@ def apply(executable, download, version, root, timeout=START_TIMEOUT):
         ready.unlink(missing_ok=True)
 
 
-def game_running():
-    """True while the game is open, so that an update never interrupts it."""
-    if sys.platform != 'win32':
-        return False
+def _kernel():
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_uint64)] * 4
+    kernel.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    return kernel
 
+
+def _game_processes(names=GAMES):
+    """Process ids of the open game, or None if Windows does not tell."""
     class Entry(ctypes.Structure):
         _fields_ = [('size', ctypes.c_uint32), ('usage', ctypes.c_uint32), ('pid', ctypes.c_uint32),
                     ('heap', ctypes.c_size_t), ('module', ctypes.c_uint32), ('threads', ctypes.c_uint32),
                     ('parent', ctypes.c_uint32), ('priority', ctypes.c_long), ('flags', ctypes.c_uint32),
                     ('name', ctypes.c_wchar * 260)]
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-    kernel.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    kernel = _kernel()
     for function in (kernel.Process32FirstW, kernel.Process32NextW):
         function.argtypes = [ctypes.c_void_p, ctypes.POINTER(Entry)]
-    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
     snapshot = kernel.CreateToolhelp32Snapshot(2, 0)
     if snapshot in (None, ctypes.c_void_p(-1).value):
-        return True  # Unknown: wait rather than risk a restart during a match.
+        return None
     try:
-        entry = Entry(size=ctypes.sizeof(Entry))
+        entry, found = Entry(size=ctypes.sizeof(Entry)), []
         more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            if entry.name.lower() in GAMES:
-                return True
+            if entry.name.lower() in names:
+                found.append(entry.pid)
             more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
-        return False
+        return found
     finally:
         kernel.CloseHandle(snapshot)
+
+
+def game_running():
+    """True while the game is open, so that an update never interrupts it."""
+    if sys.platform != 'win32':
+        return False
+    found = _game_processes()
+    return found is None or bool(found)  # Unknown: wait rather than risk a restart during a match.
+
+
+def close_playback(since, names=GAMES):
+    """Close a game that was started after since (Unix time). True if one was closed.
+
+    Only for a playback that the game itself has stopped. A game that was
+    already open before, such as a match, is never touched.
+    """
+    if sys.platform != 'win32':
+        return False
+    kernel, closed = _kernel(), False
+    for pid in _game_processes(names) or ():
+        process = kernel.OpenProcess(0x1001, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+        if not process:
+            continue
+        try:
+            times = [ctypes.c_uint64() for _ in range(4)]
+            if kernel.GetProcessTimes(process, *map(ctypes.byref, times)) and \
+                    times[0].value / 1e7 - 11644473600 >= since:
+                closed = bool(kernel.TerminateProcess(process, 0)) or closed
+        finally:
+            kernel.CloseHandle(process)
+    return closed

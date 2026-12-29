@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -80,6 +81,27 @@ class ObserverViewTests(unittest.TestCase):
         self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(),
                          head([*slots, (3, 3000)], 2) + batch(kept(0), train, kept(1), kept(2)) +
                          batch(kept(1), kept(2)) + end(7))
+
+    def test_copy_ends_when_the_last_opponent_leaves(self):
+        # Two recordings of one match: the loser's ends first, the winner's a batch later.
+        message = lambda sender, value: struct.pack('<5I2H2I', 4, 24, 30, sender, 12, 100, sender, value, sender)
+        batch = lambda tick, *parts: b''.join(parts) + struct.pack('<6I', 5, 16, tick, 5, 6, 7)
+        end = lambda tick, batches, commands: struct.pack('<8I', 6, 24, tick, 5, 6, 7, batches, commands)
+        slots, names = [(3, 1000), (3, 2000), (3, 3000)], ['가', '나', '관전자']
+        head = lambda view: match(slots, names, view)[:-32]
+        first = batch(20, message(2, 800), message(0, 1)) + batch(30, message(1, 800))
+        self.path.write_bytes(head(0) + first + batch(40, message(0, 800)) + end(40, 3, 5))
+        self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(), head(2) + first + end(30, 2, 4))
+
+    def test_blocked_file_is_remembered_until_the_next_version(self):
+        self.path.write_bytes(match([(3, 1000), (3, 2000)], ['가', '나'], 0))
+        self.assertFalse(observer_view.blocked(self.path, self.root))
+        observer_view.block(self.path, self.root)
+        self.assertTrue(observer_view.blocked(self.path, self.root))
+        self.assertIsNone(observer_view.known_shift(self.path, self.root))
+        with patch('observer_view.VERSION', '99.0.0'):
+            self.assertFalse(observer_view.blocked(self.path, self.root))
+        self.assertIsNone(observer_view.stopped_at('Playback started'))
 
     def test_other_matches_are_left_alone(self):
         for data in (match([(1, 1000), (2, 2000)], ['가'], 0, network=0),

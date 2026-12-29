@@ -43,24 +43,48 @@ class LauncherQueueTests(unittest.TestCase):
         self.assertEqual(app.work_key, 'launch')
         self.assertEqual(app.events.get(timeout=2)[1], 456)
 
-    def test_added_spectator_is_corrected_and_played_again(self):
-        app, turn, played, shown = Launcher.__new__(Launcher), object(), [], []
-        app.follow, app.store = turn, SimpleNamespace(root=Path('.'))
+    def follow(self, whole, log, *, known=None, learned=False, closed=True):
+        """What happens after the game wrote log: (views played, status texts, blocked files, logged errors)."""
+        app, played, shown, blocked, errors = Launcher.__new__(Launcher), [], [], [], []
+        app.follow, app.store = object(), SimpleNamespace(root=Path('.'))
         app.status = SimpleNamespace(set=shown.append)
         app.root = SimpleNamespace(after=lambda delay, call: call())
-        app.play_native = lambda path, game, whole: played.append((path, whole))
-        running = iter([True, True, False])
-        with patch('launcher.replay_toolbar.log_since', side_effect=[b'', b'Playback started', b'Playback stopped: x']), \
-                patch('launcher.observer_view.known_shift', return_value=None), \
-                patch('launcher.observer_view.learn', return_value=True), \
+        app.refresh = lambda: None
+        app.play_native = lambda path, game, whole: played.append(whole)
+        running, now = iter([True, True, False]), time.time()
+        with patch('launcher.replay_toolbar.log_since', side_effect=[b'', b'Playback started', b'Playback stopped: x', log]), \
+                patch('launcher.observer_view.known_shift', return_value=known), \
+                patch('launcher.observer_view.learn', return_value=learned), \
+                patch('launcher.observer_view.block', side_effect=lambda path, root: blocked.append(path.name)), \
+                patch('launcher.log_error', side_effect=lambda root, kind, text: errors.append(text)), \
+                patch('launcher.self_update.close_playback', return_value=closed) as close, \
                 patch('launcher.self_update.game_running', side_effect=lambda: next(running)):
-            app.follow_added(turn, 'a', 'game', 0, time.time() + 60)
-        self.assertEqual(played, [('a', 'added')])
-        with patch('launcher.replay_toolbar.log_since', return_value=b'Playback stopped: x'), \
-                patch('launcher.observer_view.known_shift', return_value=3):
-            app.follow_added(turn, 'a', 'game', 0, time.time() + 60)
-            app.follow_added(object(), 'a', 'game', 0, time.time() + 60)
-        self.assertEqual((len(played), len(shown)), (1, 2))
+            app.follow_playback(app.follow, Path('a'), 'game', whole, 0, now, now + 60)
+            app.follow_playback(object(), Path('a'), 'game', whole, 0, now, now + 60)
+        for call in close.call_args_list:
+            self.assertEqual(call.args, (now,))
+        return played, shown, blocked, errors, close.call_count
+
+    STOP = 'Playback stopped: after batch 1 expected tick={0} seed=5 rng=12 checksum=9 actual tick={0} seed=5 rng=15 checksum=9\r\n'
+
+    def test_added_spectator_is_corrected_and_played_again(self):
+        for closed in (True, False):
+            played, shown, blocked, errors, _ = self.follow('added', self.STOP.format(20).encode(), learned=True, closed=closed)
+            self.assertEqual((played, len(shown), blocked), (['added'], 1, []))
+            self.assertIn('expected tick=20', errors[0])
+
+    def test_early_stop_falls_back_to_the_recorded_view(self):
+        for whole, known in (('added', 4), ('added', None), ('spectated', None)):
+            played, _, blocked, _, closes = self.follow(whole, self.STOP.format(20).encode(), known=known)
+            self.assertEqual((played, blocked, closes), ([''], ['a'], 1))
+
+    def test_late_stop_or_recorded_view_never_closes_the_game(self):
+        for whole, tick in (('spectated', 5000), ('added', 5000), ('', 20)):
+            played, shown, blocked, errors, closes = self.follow(whole, self.STOP.format(tick).encode())
+            self.assertEqual((played, len(shown), blocked, len(errors), closes), ([], 1, [], 1, 0))
+
+    def test_finished_playback_is_left_alone(self):
+        self.assertEqual(self.follow('added', b'Playback finished: final state matched\r\n'), ([], [], [], [], 0))
 
     def test_play_shows_the_whole_map_whenever_possible(self):
         app, played = Launcher.__new__(Launcher), []

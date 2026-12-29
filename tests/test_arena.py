@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arena
+import replay_toolbar
 from engine import _key, _signature
 from replay_store import Store
 from test_match_policy import capture
@@ -153,6 +154,17 @@ class ReportTests(unittest.TestCase):
         for key in ('app', 'app_version', 'created'):
             self.assertTrue(report[key])
         self.assertIn('MS01', arena.preview_text(report))
+
+    def test_report_has_the_playback_log_of_the_game(self):
+        game = self.root / 'game' / 'KingdomUnderFire.exe'
+        log = replay_toolbar.log_path(game)
+        log.parent.mkdir(parents=True)
+        self.assertNotIn('게임 replay.log', [s['name'] for s in arena.build_report(self.root, game=game)['sections']])
+        log.write_bytes('Replay loaded: C:\\Users\\hong\\가.kufrpl\r\nPlayback stopped: after batch 1'.encode('cp949'))
+        text = next(s['text'] for s in arena.build_report(self.root, game=game)['sections'] if s['name'] == '게임 replay.log')
+        self.assertIn('가.kufrpl', text)
+        self.assertIn('Playback stopped', text)
+        self.assertNotIn('hong', text)
 
     def test_attachment_follows_the_computer_rule(self):
         report = arena.build_report(self.root, replay=replay(self.store, 'a.kufreplay', COMPUTER))

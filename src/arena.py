@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 import native_replay
+import replay_toolbar
 from diagnostics import game_identity, log_error, record_game_identity
 from match_policy import inspect_replay
 from replay_store import atomic_json
@@ -114,14 +115,14 @@ def mask(text):
     return re.sub(r'(?i)([a-z]:[\\/]+users[\\/]+)[^\\/"\r\n]+', r'\1***', text)
 
 
-def _tail(path, limit):
+def _tail(path, limit, encoding='utf-8'):
     with path.open('rb') as stream:
         size = os.fstat(stream.fileno()).st_size
         stream.seek(max(0, size - limit))
-        return stream.read(limit).decode('utf-8', 'replace')
+        return stream.read(limit).decode(encoding, 'replace')
 
 
-def _sections(root):
+def _sections(root, game=None):
     root = Path(root)
     errors, inbox = root / 'Errors', root / 'CaptureInbox'
     sources = [('engine.log', root / 'engine.log', 200_000),
@@ -141,6 +142,13 @@ def _sections(root):
     sources += [(p.name, p, 50_000) for p in newest(errors / 'History', '*.log', 2)]
     sources += [(p.name, p, 5_000) for p in newest(inbox, '*.rejected*.json', 5)]
     sections = []
+    if game:  # Written by the game itself: which replay was played, and where it stopped.
+        try:
+            log = replay_toolbar.log_path(game)
+            if log.is_file():
+                sections.append({'name': '게임 replay.log', 'text': mask(_tail(log, 20_000, 'cp949'))})
+        except OSError as error:
+            sections.append({'name': '게임 replay.log', 'text': f'읽기 실패: {type(error).__name__}'})
     for name, path, limit in sources:
         try:
             if path.is_file() and not path.is_symlink():
@@ -192,7 +200,7 @@ def build_report(root, game=None, kind='error', description='', error=None, repl
         identity = game_identity(game)
         record_game_identity(root, identity)
         engine = f"{identity.get('machine', '?')} {str(identity.get('sha256', '읽기 실패'))[:16]}"
-    sections, attachments = _sections(root), []
+    sections, attachments = _sections(root, game), []
     if replay:
         try:
             attachment, summary = _attachment(replay)

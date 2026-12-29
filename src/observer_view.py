@@ -17,6 +17,10 @@ A match without a spectator gets one in the next free slot:
   that count, and the game would wait forever. They are left out. The recorder's
   own checks stay in the file, so the game still compares every later seed and
   checksum with the original match.
+
+Recordings of one match end when their recorder leaves. The copy ends in the
+batch in which the last opponent leaves, as the recording of that opponent does:
+the short rest is only the winner or the spectators leaving.
 """
 import json
 import os
@@ -28,16 +32,19 @@ from pathlib import Path
 from match_policy import OBSERVER_RACE, REMOTE_HUMAN, player_name
 from native_replay import HEADER, MAX_REPLAY, NAMES, SLOT, SLOTS, START_SIZE, inspect
 from replay_store import atomic_json
+from updater import VERSION
 
 COUNT, VIEW, HOST = 30, 800, 824     # Offsets inside the start record
 START_COMMAND, START_COMMAND_SIZE = 1007, 108
 RACES = 20                           # Of 11 slots, inside the start command record
 TURN, LOADED = 98, 1005            # Messages that the game waits for from every participant
+LEAVE, LEFT = 100, 800               # Message and its value when a participant leaves
 PEER_CHECKS = (1004, 1009)           # State hashes and details that participants compare
 CHECKS = (3, 5, 6)                   # Records: [u32 tick, u32 seed, u32 random calls, u32 checksum]
 MAX_SHIFT = 4096
 USUAL_SHIFT = 3
 KEEP = 5
+BLOCKED = 'blocked'
 _STATE = r'tick=(\d+) seed=(\d+) rng=(\d+) checksum=(\d+)'
 _STOPPED = re.compile(r'Playback stopped: .*?expected ' + _STATE + ' actual ' + _STATE)
 
@@ -100,6 +107,33 @@ def _shift_checks(data, shift):
         offset += size
 
 
+def _until_decided(data):
+    """End the replay with the batch after which at most one player is left."""
+    base = HEADER + 8
+    playing = {slot for slot, (controller, race, name) in enumerate(_slots(data[base:base + START_SIZE]))
+               if controller == REMOTE_HUMAN and race != OBSERVER_RACE and name}
+    offset, batches, commands = HEADER, 0, 0
+    while offset + 8 <= len(data):
+        kind, size = struct.unpack_from('<2I', data, offset)
+        body = offset + 8
+        offset = body + size
+        if offset > len(data):
+            break
+        if kind == 4:
+            commands += 1
+            if size == 24:
+                sender, op, value = (struct.unpack_from(form, data, body + at)[0]
+                                     for form, at in (('<I', 4), ('<H', 12), ('<H', 16)))
+                if op == LEAVE and value == LEFT:
+                    playing.discard(sender)
+        elif kind == 5:
+            batches += 1
+            if len(playing) <= 1 and size >= 16:
+                return data[:offset] + struct.pack('<2I', 6, 24) + data[body:body + 16] + struct.pack(
+                    '<2I', batches, commands)
+    return data
+
+
 def _with_turns(data, slot):
     """Give slot the turn messages that another participant sent, and drop the peer checks."""
     result, offset, change, batch = bytearray(data[:HEADER]), HEADER, 0, {}
@@ -139,6 +173,8 @@ def convert(data, shift=0):
     kind, slot = _plan(data[base:base + START_SIZE])
     if not kind:
         raise ValueError('이 리플레이는 전체 맵으로 재생할 수 없습니다.')
+    if kind in (SPECTATED, ADDED):
+        data = _until_decided(data)
     if kind == ADDED:
         # Same layout as a match in which somebody spectated from the next free slot.
         command = _start_command(data)
@@ -171,6 +207,28 @@ def known_shift(path, root):
     return value if type(value) is int and 0 <= value <= MAX_SHIFT else None
 
 
+def block(path, root):
+    """Remember that the whole map does not work for this file, until the launcher is updated."""
+    known = _read_shifts(root)
+    known[_key(path)] = f'{BLOCKED} {VERSION}'
+    _save(root, known)
+
+
+def blocked(path, root):
+    return _read_shifts(root).get(_key(path)) == f'{BLOCKED} {VERSION}'
+
+
+def stopped_at(log):
+    """Game tick at which a playback stopped, or None."""
+    stopped = _STOPPED.search(log)
+    return int(stopped[1]) if stopped else None
+
+
+def _save(root, known):
+    _shift_file(root).parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(_shift_file(root), known)
+
+
 def _key(path):
     return f'{Path(path).name}|{Path(path).stat().st_size}'
 
@@ -188,8 +246,7 @@ def learn(path, root, log):
         return False  # The match itself would differ.
     known = _read_shifts(root)
     known[_key(path)] = shift
-    _shift_file(root).parent.mkdir(parents=True, exist_ok=True)
-    atomic_json(_shift_file(root), known)
+    _save(root, known)
     return True
 
 

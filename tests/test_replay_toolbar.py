@@ -34,6 +34,14 @@ class ReplayToolbarTests(unittest.TestCase):
             stream.write(b'19:55:00 Playback started: 20 batches\r\n')
         self.assertEqual(self.hide(offset), (True, 1))
 
+    def test_does_nothing_after_a_stop_or_for_a_replaced_playback(self):
+        with self.log.open('ab') as stream:
+            stream.write(b'19:55:00 Playback started: 20 batches\r\n19:55:01 Playback stopped: after batch 1\r\n')
+        self.assertEqual(self.hide(0), (False, 0))
+        with patch.object(replay_toolbar, 'press_h') as press:
+            self.assertFalse(replay_toolbar.hide(self.game, 0, lambda: False))
+        press.assert_not_called()
+
     def test_never_types_into_another_window(self):
         self.assertEqual(self.hide(0, front=False), (False, 0))
 

@@ -35,6 +35,9 @@ COLUMNS = [('date', '경기 시각', 150, False), ('map', '지도', 170, True), 
 VIEW_NAMES = {observer_view.RECORDED: '전체 맵', observer_view.SPECTATED: '전체 맵',
               observer_view.ADDED: '전체 맵', '': '기록된 시점'}
 WHOLE_MAP = (observer_view.SPECTATED, observer_view.ADDED)  # Shown from a converted copy
+EARLY_STOP = 100        # Game ticks. A stop this early means that the converted copy does not work.
+FOLLOW_TIME = 4 * 3600
+REPLAY_PAUSE = 3000     # Steam ignores a start request until it has noticed that the game is closed.
 NATIVE_SHORTCUTS = [
     ('Space', '일시정지 / 다시 재생'),
     ('< / >', '10초 뒤로 / 10초 앞으로'),
@@ -410,6 +413,8 @@ class Launcher:
                 game, self.store.config.get('native_folder'), self.store.replays):
             try:
                 replay, view = native_replay.inspect(path), observer_view.available(path)
+                if observer_view.blocked(path, self.store.root):
+                    view = ''
                 self.uploader.verdict(path)
             except OSError:
                 continue
@@ -516,51 +521,70 @@ class Launcher:
 
     def play_native(self, path, game, whole=''):
         hide = self.store.config.get('hide_toolbar', True)
+        turn = self.follow = object()  # Only the latest playback is followed.
 
         def run():
-            offset = replay_toolbar.log_size(game)
+            offset, since = replay_toolbar.log_size(game), time.time()
             native_replay.play(observer_view.prepare(path, self.store.root) if whole else path)
-            if hide and not (self.toolbar_thread and self.toolbar_thread.is_alive()):
-                self.toolbar_thread = threading.Thread(target=self.hide_toolbar, args=(game, offset), daemon=True)
+            if hide:
+                self.toolbar_thread = threading.Thread(target=self.hide_toolbar, args=(turn, game, offset), daemon=True)
                 self.toolbar_thread.start()
-            return offset
+            return offset, since
 
-        def done(offset):
+        def done(result):
             self.status.set('리플레이를 불러오는 중입니다. 게임에서 [ 와 ] 키는 배속, Space는 일시정지, '
                             '< 와 > 는 10초 이동, H는 진행 표시입니다.')
-            if whole == observer_view.ADDED:
-                self.follow = object()  # Only the latest playback is followed.
-                self.follow_added(self.follow, path, game, offset, time.time() + replay_toolbar.LOAD_TIMEOUT)
+            offset, since = result
+            self.follow_playback(turn, path, game, whole, offset, since, since + replay_toolbar.LOAD_TIMEOUT)
         self.work(run, done, key='launch')
 
-    def follow_added(self, turn, path, game, offset, deadline):
-        """The first playback with an added spectator measures the random call count; the second uses it."""
+    def follow_playback(self, turn, path, game, whole, offset, since, deadline):
+        """Watch the game's log. The whole map falls back to the recorded view when the game refuses it."""
         if turn is not self.follow:
             return
         log = replay_toolbar.log_since(game, offset).decode('cp949', 'replace')
-        if 'Playback stopped' in log:
-            if observer_view.known_shift(path, self.store.root) is None and observer_view.learn(
-                    path, self.store.root, log):
-                self.status.set('전체 맵 재생에 맞게 고쳤습니다. 게임 창을 닫으면 자동으로 다시 재생합니다. 처음 한 번만 필요합니다.')
-                self.replay_when_closed(turn, path, game, time.time() + 600)
-            else:
-                self.status.set('이 경기는 전체 맵으로 재생할 수 없습니다. 기록된 시점으로 재생을 눌러 주세요.')
-        elif time.time() < deadline:
-            started = 'Playback started' in log
-            self.root.after(1000, lambda: self.follow_added(
-                turn, path, game, offset, min(deadline, time.time() + 15) if started else deadline))
+        if '\n' in log.partition('Playback stopped')[2]:  # The whole line has been written.
+            self.playback_stopped(turn, path, game, whole, log, since)
+        elif 'Playback finished' not in log and 'Playback ended' not in log and time.time() < deadline:
+            if 'Playback started' in log:
+                deadline = since + FOLLOW_TIME
+            wait = 1000 if time.time() - since < replay_toolbar.LOAD_TIMEOUT else 5000
+            self.root.after(wait, lambda: self.follow_playback(turn, path, game, whole, offset, since, deadline))
 
-    def replay_when_closed(self, turn, path, game, deadline):
+    def playback_stopped(self, turn, path, game, whole, log, since):
+        root, tick = self.store.root, observer_view.stopped_at(log)
+        line = next(line for line in log.splitlines() if 'Playback stopped' in line)
+        log_error(root, 'playback-stopped', f'{path.name} [{whole or "original"}] {line}')
+        converted = whole in (observer_view.SPECTATED, observer_view.ADDED)
+        if not converted:
+            self.status.set('게임이 이 리플레이의 재생을 멈췄습니다. 에러 리포트를 보내 주시면 확인하겠습니다.')
+            return
+        if (whole == observer_view.ADDED and observer_view.known_shift(path, root) is None and
+                observer_view.learn(path, root, log)):
+            message = '전체 맵 재생에 맞게 고쳤습니다.'
+        elif tick is not None and tick <= EARLY_STOP:
+            observer_view.block(path, root)
+            message, whole = '이 경기는 전체 맵으로 볼 수 없어 기록된 시점으로 바꿉니다.', ''
+            self.refresh()
+        else:
+            self.status.set('게임이 재생을 멈췄습니다. 이어서 보려면 게임을 닫고 기록된 시점으로 재생을 눌러 주세요.')
+            return
+        # The game shows only a black screen now, and it was started by this playback.
+        closed = self_update.close_playback(since)
+        self.status.set(message + (' 게임을 다시 시작합니다.' if closed else ' 게임 창을 닫으면 자동으로 다시 재생합니다.'))
+        self.root.after(REPLAY_PAUSE, lambda: self.replay_when_closed(turn, path, game, whole, time.time() + 600))
+
+    def replay_when_closed(self, turn, path, game, whole, deadline):
         if turn is not self.follow or time.time() > deadline:
             return
         if self_update.game_running():
-            self.root.after(1000, lambda: self.replay_when_closed(turn, path, game, deadline))
+            self.root.after(1000, lambda: self.replay_when_closed(turn, path, game, whole, deadline))
         else:
-            self.play_native(path, game, whole=observer_view.ADDED)
+            self.play_native(path, game, whole=whole)
 
-    def hide_toolbar(self, game, offset):
+    def hide_toolbar(self, turn, game, offset):
         try:
-            replay_toolbar.hide(game, offset)
+            replay_toolbar.hide(game, offset, lambda: turn is self.follow)
         except Exception as error:  # Only a convenience: H still works by hand.
             log_error(self.store.root, 'replay-toolbar', error)
 

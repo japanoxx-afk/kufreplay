@@ -1,6 +1,8 @@
 import json
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -85,6 +87,21 @@ class SelfUpdateTests(unittest.TestCase):
 
     def test_source_runs_never_update_themselves(self):
         self.assertIsNone(self_update.installed())
+
+
+class ClosePlaybackTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows processes')
+    def test_only_a_game_started_by_the_playback_is_closed(self):
+        name = 'ping.exe'
+        before = time.time()
+        process = subprocess.Popen([name, '-n', '60', '127.0.0.1'], stdout=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.assertFalse(self_update.close_playback(time.time() + 5, (name,)))
+        self.assertIsNone(process.poll())
+        self.assertTrue(self_update.close_playback(before - 1, (name,)))
+        process.wait(10)
+        self.assertFalse(self_update.close_playback(before - 1, ('no-such-game.exe',)))
 
 
 if __name__ == '__main__':

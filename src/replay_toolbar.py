@@ -13,6 +13,7 @@ from native_replay import ini_path
 
 GAME = 'kingdomunderfire.exe'
 STARTED = b'Playback started'
+STOPPED = b'Playback stopped'
 LOAD_TIMEOUT = 180
 FOCUS_TIMEOUT = 120
 SETTLE = 4             # The log line is written just before the map appears.
@@ -101,9 +102,14 @@ def press_h():
     return send(2) and pressed
 
 
-def hide(game, offset):
-    """Wait for playback to start, then hide the toolbar. True when H was sent."""
-    if not _wait(lambda: _started(game, offset), LOAD_TIMEOUT):
+def hide(game, offset, wanted=lambda: True):
+    """Wait for playback to start, then hide the toolbar. True when H was sent.
+
+    Nothing is sent once wanted() is false: another playback has replaced this one.
+    """
+    if not _wait(lambda: not wanted() or _started(game, offset), LOAD_TIMEOUT):
         return False
     time.sleep(SETTLE)
-    return _wait(game_in_front, FOCUS_TIMEOUT, .3) and press_h()
+    if not _wait(lambda: not wanted() or game_in_front(), FOCUS_TIMEOUT, .3):
+        return False
+    return wanted() and STOPPED not in log_since(game, offset) and press_h()
