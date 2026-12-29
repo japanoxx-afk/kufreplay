@@ -10,9 +10,11 @@ A match without a spectator gets one in the next free slot:
   added spectator repeats the ones of a player, as real spectators do.
 - Setting up the map makes a few more random calls. The game reseeds afterwards,
   so the match itself stays the same, but the call count, and the checksum that
-  includes it, stay higher by a constant. It is usually 3. If the first check
-  fails, the constant is read from the game's log, and only accepted if the seed
-  is equal and nothing else in the checksum changed.
+  includes it, stay higher by a constant: 3 if the spectator gets one of the
+  map's start positions, 0 if the players have taken them all (measured in both
+  cases). If the first check fails anyway, the constant is read from the game's
+  log, and only accepted if the seed is equal and nothing else in the checksum
+  changed.
 - The state hashes that participants sent each other no longer match because of
   that count, and the game would wait forever. They are left out. The recorder's
   own checks stay in the file, so the game still compares every later seed and
@@ -42,10 +44,11 @@ LEAVE, LEFT = 100, 800               # Message and its value when a participant 
 PEER_CHECKS = (1004, 1009)           # State hashes and details that participants compare
 CHECKS = (3, 5, 6)                   # Records: [u32 tick, u32 seed, u32 random calls, u32 checksum]
 MAX_SHIFT = 4096
-USUAL_SHIFT = 3
+START_CALLS = 3                      # Random calls for a participant with a start position
+MAP_NAME = 544
 KEEP = 5
 BLOCKED = 'blocked'
-_STATE = r'tick=(\d+) seed=(\d+) rng=(\d+) checksum=(\d+)'
+_STATE = r'tick=(\d+) seed=(-?\d+) rng=(-?\d+) checksum=(-?\d+)'  # The game prints signed numbers.
 _STOPPED = re.compile(r'Playback stopped: .*?expected ' + _STATE + ' actual ' + _STATE)
 
 RECORDED, SPECTATED, ADDED = 'recorded', 'spectated', 'added'
@@ -75,13 +78,24 @@ def _plan(start):
     return '', None
 
 
+def usual_shift(start):
+    """Extra random calls that an added spectator causes, from the start positions in the map's name: (2)Name.kfm."""
+    positions = re.match(rb'\((\d+)\)', start[MAP_NAME:MAP_NAME + 256])
+    players = struct.unpack_from('<H', start, COUNT)[0] - 1
+    return 0 if positions and int(positions[1]) <= players else START_CALLS
+
+
+def _start(path):
+    with Path(path).open('rb') as stream:
+        stream.seek(HEADER + 8)
+        return stream.read(START_SIZE)
+
+
 def available(path):
     """How the whole map can be shown: recorded, spectated, added or ''."""
     if inspect(path).match.kind != 'humans':
         return ''
-    with Path(path).open('rb') as stream:
-        stream.seek(HEADER + 8)
-        return _plan(stream.read(START_SIZE))[0]
+    return _plan(_start(path))[0]
 
 
 def _start_command(data):
@@ -240,7 +254,7 @@ def learn(path, root, log):
         return False
     expected, actual = ([int(value) for value in stopped.groups()[i:i + 4]] for i in (0, 4))
     error = actual[2] - expected[2]
-    shift = USUAL_SHIFT + error
+    shift = usual_shift(_start(path)) + error
     if (expected[:2] != actual[:2] or not error or not 0 <= shift <= MAX_SHIFT or
             (actual[3] - expected[3] - error) & 0xffffffff):
         return False  # The match itself would differ.
@@ -258,7 +272,8 @@ def prepare(path, root):
         return path
     if path.stat().st_size > MAX_REPLAY:
         raise ValueError('리플레이 파일이 너무 커서 전체 맵으로 재생할 수 없습니다.')
-    data = convert(path.read_bytes(), USUAL_SHIFT if (shift := known_shift(path, root)) is None else shift)
+    shift = known_shift(path, root)
+    data = convert(path.read_bytes(), usual_shift(_start(path)) if shift is None else shift)
     folder = Path(root) / 'Playback' / 'Observer'
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / path.name

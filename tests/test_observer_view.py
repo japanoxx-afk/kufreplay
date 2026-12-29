@@ -67,6 +67,19 @@ class ObserverViewTests(unittest.TestCase):
         self.assertEqual(observer_view.prepare(self.path, self.root).read_bytes(),
                          make(6)(match([*slots, (3, 3000)], names, 2)))
 
+    def test_full_map_needs_no_shift_and_signed_log_numbers_are_read(self):
+        data = bytearray(match([(3, 1000), (3, 2000)], ['가', '나'], 0))
+        for name, shift in ((b'(2)DarkOrigin_beta.kfm', 0), (b'(3)TauCross.kfm', 3), (b'Other.kfm', 3)):
+            struct.pack_into('32s', data, BASE + observer_view.MAP_NAME, name)
+            self.assertEqual(observer_view.usual_shift(data[BASE:BASE + native_replay.START_SIZE]), shift)
+        self.path.write_bytes(data)
+        # The line that 0.5.2 could not read.
+        line = ('2026-12-29 22:01:07 Playback stopped: after batch 1 expected tick=20 seed=-476126916 rng=48 '
+                'checksum=-474885179 actual tick=20 seed=-476126916 rng=45 checksum=-474885182\r\n')
+        self.assertEqual(observer_view.stopped_at(line), 20)
+        self.assertTrue(observer_view.learn(self.path, self.root, line))
+        self.assertEqual(observer_view.known_shift(self.path, self.root), 0)
+
     def test_added_spectator_sends_the_turn_messages_that_the_game_waits_for(self):
         message = lambda sender, *body: struct.pack('<4I', 4, 12 + len(body[0]), 30, sender) + struct.pack(
             '<I', len(body[0])) + body[0]
